@@ -8,6 +8,7 @@
 #   doh          每行“域名 IP [IP...]”：Google DoH 的应答，没写的域名解析成 8.8.4.4
 #   doh_cf       每行“域名 IP [IP...]”：Cloudflare DoH 的应答，没写的和 Google 一样
 #   doh_far      每行“域名 IP”：带外地 ECS 查询时的应答，触发测试用
+#   doh_down     存在时两家 DoH 都连不上，模拟加密 DNS 被拦；写了域名就只有这些域名查不到
 #   silent       这些 IP 不回显，也认不出是哪家 CDN
 #   dead         这些 IP 连不上
 #   dead443      这些 IP 只有 443 端口连不上，80 端口照常应答
@@ -146,6 +147,9 @@ case $url in
   https://dns.google/resolve*|https://1.1.1.1/dns-query*)
     name=${url#*name=}
     name=${name%%&*}
+    if [[ -e $STUB_DIR/doh_down && ! -s $STUB_DIR/doh_down ]] || listed doh_down "$name"; then
+      status=000 connected=0; finish 7
+    fi
     mapfile -t ips < <(lookup_all doh "$name")
     case $url in
       https://1.1.1.1/*) mapfile -t cf < <(lookup_all doh_cf "$name"); (( ${#cf[@]} )) && ips=("${cf[@]}") ;;

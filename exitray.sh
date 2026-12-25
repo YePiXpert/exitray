@@ -2862,7 +2862,8 @@ function asn(s, a) { split(s, a, " "); return a[1] }
 function notable(t) {
   if (KC[t] != "none") return 1
   if (PE[t] != "direct" && PE[t] != "inferred") return 1
-  if (EL[t] != "-" && EE[t] != "direct" && EE[t] != "inferred") return 1
+  # 加密 DNS 整个用不了时，每个目标的那一列都是未知，要点里说一次就够
+  if (EL[t] != "-" && EE[t] != "direct" && EE[t] != "inferred" && !(encdown && EE[t] == "dns")) return 1
   if (SHOW[t] || SNX[t] != "-") return 1
   if (PO[t] != "-" || PA[t] + 0 < PT[t] + 0) return 1
   return 0
@@ -2971,6 +2972,7 @@ END {
   nopen = nunk + nweak + nfake
   hijack = (ENVV["dns_hijack"] == 1)
   down = (ENVV["sysdns_down"] == 1)
+  encdown = (ENVV["encdns_down"] == 1); encfail = ENVV["n_encdns_failed"] + 0
   proxy = (ENVV["proxy"] != "-" && ENVV["proxy"] != "")
   PH = proxy ? "节点 DNS" : "系统 DNS"
   # 只测 IPv4。本机还有 IPv6 出口时，支持 IPv6 的网站一般优先走它，结论要写明只管 IPv4
@@ -3054,6 +3056,7 @@ END {
     else if (down) T1[2] = YEL "! 系统 DNS 故障" R
     else if (hijack) T1[2] = YEL "! 53 被劫持" R
     else if (nfake > 0) T1[2] = YEL "! fake-ip" R
+    else if (encdown) T1[2] = YEL "! 加密 DNS 不通" R
     else if (!("dns_hijack" in ENVV) && ntr == 0) T1[2] = DIM "- 未检测" R
     else T1[2] = GRN "✓ 正常" R
     if (!("dns_hijack" in ENVV)) T2[2] = DIM "53 端口没测" R
@@ -3114,6 +3117,11 @@ END {
     note("bad", "DNS 屏蔽", nblock " 个目标被 DNS 屏蔽：系统 DNS 不给真实地址，加密 DNS 正常")
   }
   if (down) { if (!NOTES++) print ""; note("warn", "系统 DNS", "系统 DNS 对 " nblock " 个域名都不给地址：解析器本身用不了") }
+  if (encdown) {
+    if (!NOTES++) print ""
+    note("warn", "加密 DNS", encfail " 个域名都查不到地址：Google 和 Cloudflare 的 DoH 用不了")
+    more("只测了系统 DNS：DNS 屏蔽可能漏掉，也看不出分流是不是 DNS 触发")
+  }
   if (hijack) {
     if (!NOTES++) print ""
     note("warn", "DNS 劫持", "53 端口被上游劫持：明文查询都由它应答，换公共 DNS 也没用")
@@ -3270,7 +3278,12 @@ END {
       chk("DNS 屏蔽", "bad", nblock " 个域名系统 DNS 不给真实地址")
       flow(BN, nxb, W - 13, BRIEF ? 1 : 4, "  ")
       for (i = 1; i <= FLN; i++) print spc(15) DIM FL[i] R
-    } else if (!hijack && HASE && nfake == 0) chk("DNS 屏蔽", "ok", "系统 DNS 和加密 DNS 都能解析")
+    } else if (!hijack && HASE && nfake == 0) {
+      # 有没有屏蔽是和加密 DNS 对照出来的，那边没有应答就不能说“都能解析”
+      if (encdown) chk("DNS 屏蔽", "ask", "没有加密 DNS 的应答可以对照，判断不了")
+      else if (encfail > 0) chk("DNS 屏蔽", "ok", "没发现；" encfail " 个域名加密 DNS 查不到，没有对照")
+      else chk("DNS 屏蔽", "ok", "系统 DNS 和加密 DNS 都能解析")
+    }
     if (nfake > 0) chk("fake-ip", "warn", nfake " 个域名的系统 DNS 返回 198.18.x.x，透明代理接管了解析")
     if (ENVV["trigger"] == "no-dig") chk("触发测试", "info", "没有 dig，已跳过（Debian: apt install -y dnsutils）")
     else if (ntr > 0) {
@@ -3587,6 +3600,7 @@ END {
   if (nblock > 0 && ENVV["sysdns_down"] != 1) dnsnote = dnsnote (dnsnote == "" ? "" : "，") nblock " 个目标被 DNS 屏蔽"
   if (nblock > 0 && ENVV["sysdns_down"] == 1) dnsnote = dnsnote (dnsnote == "" ? "" : "，") "系统 DNS 对 " nblock " 个域名都不给地址，解析器本身用不了"
   if (nfake > 0) dnsnote = dnsnote (dnsnote == "" ? "" : "，") nfake " 个目标返回 fake-ip，有透明代理"
+  if (ENVV["encdns_down"] == 1) dnsnote = dnsnote (dnsnote == "" ? "" : "，") "加密 DNS 对 " (ENVV["n_encdns_failed"] + 0) " 个域名都查不到地址，只测了系统 DNS，DNS 屏蔽可能漏掉"
   ipnote = ""
   if (nbyip > 0) ipnote = nbyip " 个目标按 IP 分流"
   if (npart > 0) ipnote = ipnote (ipnote == "" ? "" : "，") npart " 个目标部分 IP 连不上"
@@ -3780,7 +3794,8 @@ END {
   printf "\"coverage\":{\"direct\":%d,\"inferred\":%d,\"weak\":%d,\"unknown\":%d,\"unreachable\":%d,\"fake_ip\":%d,\"dns_blocked\":%d,\"ip_blocked\":%d,\"split_by_ip\":%d,\"diverted\":%d,\"tls_failed\":%d},", \
     ENVV["n_direct"], ENVV["n_inferred"], ENVV["n_weak"], ENVV["n_unknown"], ENVV["n_unreachable"], ENVV["n_fakeip"], ENVV["n_dnsblock"], ENVV["n_ipblock"], ENVV["n_byip"], ENVV["n_diverted"], ENVV["n_tls"]
   # exit_pool：默认出口是出口池时，池里的 IP。它们在 exits 里合成了一个默认出口
-  printf "\"exit_pool\":%s,\"intercepted\":%s,\"system_dns_down\":%s,", arr(PL, npl), (ENVV["intercept"] == "host" ? "true" : "false"), (ENVV["sysdns_down"] == 1 ? "true" : "false")
+  printf "\"exit_pool\":%s,\"intercepted\":%s,\"system_dns_down\":%s,\"encrypted_dns_down\":%s,", arr(PL, npl), \
+    (ENVV["intercept"] == "host" ? "true" : "false"), (ENVV["sysdns_down"] == 1 ? "true" : "false"), (ENVV["encdns_down"] == 1 ? "true" : "false")
   # unstable_exits：只出现过一次、复测时又没再出现的出口，不算进 exits
   printf "\"exits\":%s,\"unstable_exits\":%s,\"targets\":%s,\"dns_trigger_test\":%s,\"sni_test\":{\"baseline\":%s,\"changed\":%d,\"moved\":%d,\"results\":%s},", \
     arr(X, nx), arr(U, nu), arr(T, nt), arr(G, ng), sn(ENVV["sniff_base"]), ENVV["n_sni_changed"], ENVV["n_sni_moved"], arr(N, nn)
@@ -3810,6 +3825,8 @@ judge() {
     $21 + $22 > 0 { diverted++ }
     $23 + 0 > 0 { tls++ }
     $2 !~ /^[0-9.]+$/ && $8 + 0 > 0 { names++ }
+    # 系统 DNS 答得上来、加密 DNS 却查不到的域名。两边都查不到的多半是域名失效，不算在加密 DNS 头上
+    $2 !~ /^[0-9.]+$/ && $8 + 0 > 0 && $5 != "dns" && $10 != "-" { enames++; if ($12 == "dns") encfail++ }
     $14 == "dnsblock" { block++; next }
     $14 == "fakeip" { fake++; next }
     # 解析失败、全部 IP 都连不上的目标没有流量可分，单独计数，不影响结论：清单里总会有失效的域名，
@@ -3821,6 +3838,9 @@ judge() {
     END {
       # 系统 DNS 对绝大多数域名都不给地址，是解析器本身用不了，不是有选择的屏蔽
       down = (block >= 5 && block * 5 >= names * 4) ? 1 : 0
+      # 反过来，加密 DNS 对绝大多数域名都查不到，是 DoH 用不了。出口照样测得出来，结论不变，但没有对照，
+      # 报告不能再说 DNS 正常
+      encdown = (encfail > 0 && encfail * 5 >= enames * 4) ? 1 : 0
       if (nx >= 2) v = "split"
       else if (down) v = "inconclusive"
       else if (block > 0 || hijack) v = "dns_tampered"
@@ -3831,6 +3851,7 @@ judge() {
       printf "verdict\t%s\nn_direct\t%d\nn_inferred\t%d\nn_weak\t%d\nn_unknown\t%d\n", v, direct, inferred, weak, unknown
       printf "n_unreachable\t%d\nn_fakeip\t%d\nn_dnsblock\t%d\nn_ipblock\t%d\nn_byip\t%d\n", dead, fake, block, ipblock, byip
       printf "n_diverted\t%d\nn_tls\t%d\nsysdns_down\t%d\n", diverted, tls, down
+      printf "n_encdns_failed\t%d\nencdns_down\t%d\n", encfail, encdown
     }' "$WORK/env.tsv" "$WORK/exits.tsv" "$WORK/targets.tsv" > "$WORK/verdict.tsv" || die "分析结果时出错"
   # 默认出口是出口池时，池里有几个 IP
   printf 'pool\t%s\n' "$(ui_lines "$WORK/pool.tsv")" >> "$WORK/verdict.tsv"
