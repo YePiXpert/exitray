@@ -52,7 +52,7 @@ curl -fsSLO https://raw.githubusercontent.com/YePiXpert/exitray/main/exitray.sh
 | **结论** | 一句话，前面的色块是结论的类别 |
 | **四张卡片** | 出口、DNS、连通、证据各一张。结论只说最要紧的一条，其余的问题在这里一样看得到 |
 | **要点** | 每条一个标签。`✗` 是问题，`!` 要留意，`?` 判断不了，`·` 是补充说明 |
-| **出口** | 每个出口一个字母，后面是 IP、运营商、所在地、回显次数和它走的线路 |
+| **出口** | 每个出口一个字母，超过 25 个时接着用 `AA`、`AB`，后面是 IP、运营商、所在地、回显次数和它走的线路 |
 | **分类** | 每格一个目标，按出口上色。左列是系统 DNS 下的出口，右列是加密 DNS 下的 |
 | **DNS** | 53 端口有没有被劫持、哪些域名被屏蔽、触发测试的结果 |
 | **连通** | 按 IP 看有出入的目标：每个网段连上次数/尝试次数、走哪个出口、路由有没有改道 |
@@ -87,6 +87,7 @@ DNS 异常和 IP 拦截的结论里，只有能测的目标都有确凿证据、
 |---|---|---|
 | 实心方块，按出口上色 | 出口字母 `A` `B` | 走这个出口，证据是直接或推断 |
 | 空心方块，按出口上色 | 小写字母 `a` | 弱推断 |
+| 灰白色方块 | `+` | 第 20 个以后的出口，合成一种 |
 | 红色 `×` | `x` | 被 DNS 屏蔽 |
 | 红色方块 | `!` | 连不上 |
 | 灰色空心方块 | `?` | 未知 |
@@ -447,7 +448,7 @@ JSON 里 `split` 只表示有没有发现第二个出口，没发现不等于没
 - `coverage` 给出各有多少个目标：直接、推断、弱推断、未知、连不上、fake-ip、DNS 屏蔽、按 IP 拦截（`ip_blocked`）、按 IP 分流（`split_by_ip`）、路由改道（`diverted`）和握手不成（`tls_failed`）。
 - 每个目标的 `ips` 是逐 IP 的结果：`exit_ids` 是走的出口，只算回显和推断，弱推断不算；`state` 是 `ok`、`flaky`（时通时断）、`tls`（握手不成）、`dead`，没试过是 `null`；`connected` 和 `attempts` 是连上次数和尝试次数；`reachable` 只有 `dead` 时是 `false`；`diverted` 是改道的位置和那一跳的地址，没改道是 `null`；`route_exit_id` 是连不上的 IP 的路由指向的非默认出口，没有是 `null`。
 - 目标的 `reach` 汇总成 `ok`、`partial`、`dead`，`split_by_ip` 表示几个 IP 走了不同出口，`dns_flip` 表示同一个 IP 在明文查询之后换了出口，`sni_exit_id` 是换了 SNI 之后走的出口（没变或没抽到是 `null`）。`sni_test` 里的 `changed` 和 `moved` 是出口变了、连接被转去别处的域名数。
-- `exit_pool` 是默认出口为出口池时池里的 IP，它们在 `exits` 里合成了一个。非默认出口是地址池时，池里的 IP 在那个出口自己的 `pool` 里。`unstable_exits` 是只出现过一次、复测时没有再出现的出口，不算进 `exits`，也不影响 `verdict`。
+- `exits` 里的 `id` 就是报告里的出口字母，超过 25 个出口时会有两位的，如 `AA`。`exit_pool` 是默认出口为出口池时池里的 IP，它们在 `exits` 里合成了一个。非默认出口是地址池时，池里的 IP 在那个出口自己的 `pool` 里。`unstable_exits` 是只出现过一次、复测时没有再出现的出口，不算进 `exits`，也不影响 `verdict`。
 - `intercepted` 表示有透明代理改写连接，`system_dns_down` 表示系统 DNS 基本用不了，`encrypted_dns_down` 表示加密 DNS 基本用不了。
 - `ipv6` 是本机的 IPv6 出口，没有、或者经代理没有测时是 `null`。有值时要留意：`split`、`verdict` 和退出码只说明 IPv4 的情况。
 - `dns_trigger_test` 里测不了的条目，`untestable` 写明卡在哪一步：`mismatch` 明文应答里没有外地节点的 IP，`noecho` 拿不到回显，`nofar` 查不到外地节点的 IP。

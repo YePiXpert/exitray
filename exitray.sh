@@ -1994,7 +1994,14 @@ lookup_exits() {
 
 analyze() {
   cat > "$WORK/analyze.awk" <<'AWK'
-BEGIN { FS = OFS = "\t"; LET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" }
+BEGIN { FS = OFS = "\t" }
+
+# 第 j 个出口的字母。X 不用，报告里它是“被 DNS 屏蔽”；字母用完了接着用 AA、AB……
+function label(j, s) {
+  s = ""
+  while (j > 0) { j--; s = substr("ABCDEFGHIJKLMNOPQRSTUVWYZ", j % 25 + 1, 1) s; j = int(j / 25) }
+  return s
+}
 
 function is_private(ip, a) {
   split(ip, a, ".")
@@ -2163,7 +2170,7 @@ function summarize(key, p, j, e, c, best, top) {
     # 取读数最多的出口。次数一样多时不让默认出口占先：有一半的读数确凿地走了别的出口（回显或
     # 推断，弱推断不算），这个目标就是会被分流的，画成默认出口等于把它藏了起来
     if (c > best || (c == best && c > 0 && top == DEF && (((key, p, e) in DIR) || ((key, p, e) in INFD)))) {
-      best = c; top = e; S_L = substr(LET, j, 1)
+      best = c; top = e; S_L = LETTER[e]
     }
   }
   if (best > 0) {
@@ -2173,7 +2180,7 @@ function summarize(key, p, j, e, c, best, top) {
     else S_E = "weak"
     for (j = 1; j <= nx; j++) {
       e = ORDER[j]; c = CNT[key, p, e] + 0
-      if (e != top && c > 0) S_O = (S_O == "-" ? "" : S_O " ") substr(LET, j, 1) ":" c
+      if (e != top && c > 0) S_O = (S_O == "-" ? "" : S_O " ") LETTER[e] ":" c
     }
     return
   }
@@ -2398,7 +2405,7 @@ END {
   for (a = 2; a <= nx; a++)
     for (b = a + 1; b <= nx; b++)
       if (SEENX[ORDER[b]] > SEENX[ORDER[a]] || (SEENX[ORDER[b]] == SEENX[ORDER[a]] && ORDER[b] < ORDER[a])) { t = ORDER[a]; ORDER[a] = ORDER[b]; ORDER[b] = t }
-  for (j = 1; j <= nx; j++) LETTER[ORDER[j]] = substr(LET, j, 1)
+  for (j = 1; j <= nx; j++) LETTER[ORDER[j]] = label(j)
 
   # SNI 嗅探的读数（N 行）：把目标域名放进 SNI 发给中立回显，出口和平时不一样，就是路径上
   # 有设备按 TLS 域名分流；有应答却不是回显，是连接被转去了别的服务器
@@ -2547,7 +2554,7 @@ END {
     e = ORDER[j]
     sig = (F <= L2 && (e in REP)) ? hops(REP[e], F, L2) : "-"
     if (sig == "") sig = "-"
-    print substr(LET, j, 1), e, SEENX[e] + 0, (e == DEF ? 1 : 0), sig > f
+    print LETTER[e], e, SEENX[e] + 0, (e == DEF ? 1 : 0), sig > f
   }
 
   f = OUT "/detail.tsv"
@@ -2582,7 +2589,7 @@ report_text() {
   depth=$COLOR_DEPTH
   cat > "$WORK/report.awk" <<'AWK'
 BEGIN {
-  FS = "\t"; E = sprintf("%c", 27); W = 76
+  FS = "\t"; E = sprintf("%c", 27); W = 76; NGRID = 20
   # 256 色终端用柔和的色号，其余退回 8 色；不用颜色时这些全是空串
   if (DEPTH == 256) {
     R = E "[0m"; B = E "[1m"; DIM = E "[38;5;245m"; FNT = E "[38;5;240m"
@@ -2816,21 +2823,27 @@ function wcells(st, n) {
   if (DEPTH == 0) return rep(tolower(st), n)
   return lfg(st) rep("□", n) R
 }
-function bar(k, enc, j, st, v, w, n, nw, s) {
-  s = ""; BARW = 0; BART = 0
-  for (j = 1; j <= nx + 3; j++) {
-    st = (j <= nx) ? XL[j] : (j == nx + 1 ? "X" : (j == nx + 2 ? "!" : "?"))
-    v = (enc ? ME[k, st] : MP[k, st]) + 0
-    if (v == 0) continue
-    w = (j <= nx) ? (enc ? MEW[k, st] : MPW[k, st]) + 0 : 0
-    n = (BSCALE < 1) ? int(v * BSCALE + 0.5) : v
-    if (n < 1) n = 1
-    nw = (BSCALE < 1) ? int(w * BSCALE + 0.5) : w
-    if (w > 0 && nw < 1) nw = 1
-    if (nw > n) nw = n
-    s = s cells(st, n - nw) wcells(st, nw); BARW += n; BART += v
+# 概览里分得清的出口只有前 NGRID 个，后面的合成一种，写成 +
+function gridst(l) { return ((l in LIX) && LIX[l] > NGRID) ? "+" : l }
+function bar(k, enc, sc, ng, j, st, v, w, n, nw, s) {
+  ng = (nx > NGRID) ? NGRID + 1 : nx
+  # 每种至少占一格，出口种类很多时按比例缩了还会超宽，就再缩一点
+  for (sc = BSCALE; ; sc *= 0.8) {
+    s = ""; BARW = 0; BART = 0
+    for (j = 1; j <= ng + 3; j++) {
+      st = (j <= ng) ? gridst(XL[j]) : (j == ng + 1 ? "X" : (j == ng + 2 ? "!" : "?"))
+      v = (enc ? ME[k, st] : MP[k, st]) + 0
+      if (v == 0) continue
+      w = (j <= ng) ? (enc ? MEW[k, st] : MPW[k, st]) + 0 : 0
+      n = (sc < 1) ? int(v * sc + 0.5) : v
+      if (n < 1) n = 1
+      nw = (sc < 1) ? int(w * sc + 0.5) : w
+      if (w > 0 && nw < 1) nw = 1
+      if (nw > n) nw = n
+      s = s cells(st, n - nw) wcells(st, nw); BARW += n; BART += v
+    }
+    if (BARW <= 27 || sc < 0.001) return s
   }
-  return s
 }
 
 # 逐 IP 按网段汇总：每个 /24 连上几次、试了几次、走哪个出口、有没有改道；同一个 /16 里几段
@@ -3001,12 +3014,12 @@ FILENAME == F_TARGETS {
   if (!($1 in CL)) { nc++; CO[nc] = $1; CL[$1] = $1 }
   CCOUNT[$1]++
   # 概览里这个目标占的那一格：出口字母，X 被 DNS 屏蔽，! 连不上，? 未知
-  st = $3
+  st = gridst($3)
   if (st == "?" && $5 == "noconn") st = "!"
   MP[$1, st]++
   if ($5 == "weak") { MPW[$1, st]++; HASW = 1 }
   if ($10 != "-") {
-    HASE = 1; st = $10
+    HASE = 1; st = gridst($10)
     if (st == "?" && $12 == "noconn") st = "!"
     ME[$1, st]++
     if ($12 == "weak") { MEW[$1, st]++; HASW = 1 }
@@ -3278,9 +3291,11 @@ END {
 
   # ---------- 出口 ----------
   sec("出口", nx " 个" (np > 1 ? " · 默认出口是 " np " 个 IP 的出口池" : ""))
+  # 最后一个出口的字母最长，前面的补齐，后面的列才对得上
+  lw = length(XL[nx]) - 1
   for (j = 1; j <= nx; j++) {
     other = (j > 1 && XORG[j] != "-" && XORG[1] != "-" && asn(XORG[j]) != asn(XORG[1]))
-    line = "  " badge(XL[j]) " " (XDEF[j] ? "默认" : "    ") "  " B pad(maskall(XI[j]), 16) R " " fit(XORG[j] == "-" ? "运营商没查到" : XORG[j], other ? 35 : 49)
+    line = "  " badge(XL[j]) spc(lw + 1 - length(XL[j])) " " (XDEF[j] ? "默认" : "    ") "  " B pad(maskall(XI[j]), 16) R " " fit(XORG[j] == "-" ? "运营商没查到" : XORG[j], (other ? 35 : 49) - lw)
     if (other) line = line "  " YEL "非默认运营商" R
     print line
     n2 = 0
@@ -3332,14 +3347,17 @@ END {
     if (HASE) line = line spc(BW - CWP[i]) "    " CBE[i]
     print line
   }
-  line = ""
-  for (j = 1; j <= nx; j++) line = line (line == "" ? "" : "   ") (DEPTH == 0 ? "" : cells(XL[j], 1) " ") XL[j] (XDEF[j] ? " 默认" : "")
+  # 图例，一行放不下就折行
+  n2 = 0
+  for (j = 1; j <= nx && j <= NGRID; j++) IT[++n2] = (DEPTH == 0 ? "" : cells(XL[j], 1) " ") XL[j] (XDEF[j] ? " 默认" : "")
+  if (nx > NGRID) IT[++n2] = cells("+", 1) " 其余 " nx - NGRID " 个出口"
   for (c = 1; c <= nc; c++) { if (MP[CO[c], "X"] + ME[CO[c], "X"] > 0) hx = 1; if (MP[CO[c], "!"] + ME[CO[c], "!"] > 0) hd = 1; if (MP[CO[c], "?"] + ME[CO[c], "?"] > 0) hq = 1 }
-  if (HASW) line = line "   " (DEPTH == 0 ? "小写" : wcells(XL[1], 1)) " 弱推断"
-  if (hx) line = line "   " cells("X", 1) (down ? " 系统 DNS 查不到" : " DNS 屏蔽")
-  if (hd) line = line "   " cells("!", 1) " 连不上"
-  if (hq) line = line "   " cells("?", 1) " 未知"
-  print "  " spc(17) line
+  if (HASW) IT[++n2] = (DEPTH == 0 ? "小写" : wcells(XL[1], 1)) " 弱推断"
+  if (hx) IT[++n2] = cells("X", 1) (down ? " 系统 DNS 查不到" : " DNS 屏蔽")
+  if (hd) IT[++n2] = cells("!", 1) " 连不上"
+  if (hq) IT[++n2] = cells("?", 1) " 未知"
+  flow(IT, n2, W - 17, 9, "   ")
+  for (i = 1; i <= FLN; i++) print "  " spc(17) FL[i]
   # 分享用的图片只要概览，到这里为止
   if (SHARE) {
     print ""
