@@ -1495,6 +1495,53 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual([e['ip'] for e in self.json()['exits']], ['8.8.8.8', '9.9.9.9'])
         self.assertEqual(queue(), [])
 
+    def test_more_exits_than_letters(self):
+        # 每个目标各有各的出口（按目标散列的负载均衡就这样）。字母用完了接着用 AA、AB；X 在报告里是
+        # “被 DNS 屏蔽”，不能拿来当出口的字母，否则走那个出口的目标会被说成被屏蔽
+        cats = ['ai', 'meta', 'google', 'stream', 'bank']
+        names = [(cats[k % 5], f't{k}.example') for k in range(40)]
+        ips = ['8.8.8.8', *(f'9.{k}.1.1' for k in range(1, 40))]
+        self.analyze(rows(*self.calibration(),
+                          *(('T', ps, c, name, 1, f'1.1.{k}.2', ips[k], 'cloudflare', '-', '-', f'10.0.0.{k + 1} 5.6.7.8', 'ok')
+                            for k, (c, name) in enumerate(names) for ps in 'EP')), names)
+        data = self.json()
+        self.assertEqual([e['id'] for e in data['exits']],
+                         [*'ABCDEFGHIJKLMNOPQRSTUVWYZ', *(f'A{c}' for c in 'ABCDEFGHIJKLMNO')])
+        letter = {e['ip']: e['id'] for e in data['exits']}
+        self.assertEqual({t['name']: t['system_dns']['exit_id'] for t in data['targets']},
+                         {name: letter[ips[k]] for k, (_, name) in enumerate(names)})
+        self.assertEqual(data['coverage'], {**self.COVERAGE, 'direct': 40})
+        for setting in ('0', '2'):
+            lines = plain(self.run_report(f'USE_COLOR={setting}; report_text')).splitlines()
+            self.check_layout(lines)
+            # 出口列表：字母有长有短，IP 照样对齐
+            listed = [re.match(r'  [\[ ]([A-Z]+)[\] ] +(?:默认)? +(\d[\d.]+) +AS', l) for l in lines]
+            listed = [m for m in listed if m]
+            self.assertEqual({m.group(2): m.group(1) for m in listed}, letter)
+            self.assertEqual(len({cells(m.string[:m.start(2)]) for m in listed}), 1)
+            # 概览里前 20 个出口各有各的字母，后面的合成一种
+            grid = [l for l in lines if re.match(r'  (AI|Meta|Google|流媒体|银行) +8   ', l)]
+            self.assertEqual(len(grid), 5, lines)
+            self.assertTrue(any('其余 20 个出口' in l for l in lines))
+            if setting == '0':
+                shown = ''.join(l.split()[2] for l in grid)
+                self.assertEqual(sorted(shown), sorted('ABCDEFGHIJKLMNOPQRST' + '+' * 20))
+
+    def test_many_exits_in_one_category_stay_inside_the_width(self):
+        # 概览里每种出口至少占一格。一个分类里出口很多、又有连不上的，也不能超宽
+        names = [('ai', f't{k}.example') for k in range(130)]
+        data = [*self.calibration()]
+        for k, (_, name) in enumerate(names):
+            ex = '8.8.8.8' if k < 50 else f'9.{k}.1.1'
+            dead = k % 40 == 1
+            data += [('T', ps, 'ai', name, 1, f'1.1.{k}.2', '-' if dead else ex, '-' if dead else 'cloudflare', '000' if dead else '-', '-',
+                      '-' if dead else f'10.0.0.{k + 1} 5.6.7.8', 'dead' if dead else 'ok') for ps in 'EP']
+        self.analyze(rows(*data), names)
+        for setting in ('0', '2'):
+            lines = plain(self.run_report(f'USE_COLOR={setting}; report_text')).splitlines()
+            self.check_layout(lines)
+            self.assertTrue(any(re.match(r'  AI +130   \S+ +\S+$', l) for l in lines), lines)
+
     def other_exit_rows(self, first, second):
         """两个目标各回显了一个非默认出口的 IP，线路相同。"""
         return [('T', 'P', 'meta', 'f.example', 1, '2.2.2.2', first, 'meta', '-', '-', self.B_PATH, 'ok'),
