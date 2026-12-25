@@ -212,6 +212,50 @@ class SpawnTests(unittest.TestCase):
                          ['16 trigger_one a.example', 'after 8', '3 trigger_one a.example', 'after 3'])
 
 
+class StepNoteTests(unittest.TestCase):
+    """每一步结束时的那行说明。只在终端里显示，完整流程的测试看不到，这里直接跑那几个函数。"""
+
+    def run_step(self, code):
+        work = Path(tempfile.mkdtemp(prefix='exitray-test-'))
+        self.addCleanup(shutil.rmtree, work, True)
+        (work / 'rows.d').mkdir()
+        result = shell(f"""
+            WORK='{posix(work)}'; PROGRESS=$WORK/progress; BASE_IP=8.8.8.8
+            touch "$PROGRESS" "$WORK"/{{rows,env,exits,targets,unstable}}.tsv
+            step_end() {{ printf '%s' "$1"; }}
+            {code}
+        """)
+        self.assertEqual(result.stderr, '')
+        return result.stdout
+
+    def test_calibration_calls_an_exit_rotating_by_the_rule_of_the_report(self):
+        # 基线是第一次。只有一次不一样的不算在轮换，两个出口各见过两次、或者一共三个才算
+        for exits, note in (('8.8.8.8 7.7.7.7 8.8.8.8', '已发现 2 个出口'), ('7.7.7.7 7.7.7.7 7.7.7.7', '已发现 1 个出口'),
+                            ('8.8.8.8 7.7.7.7 7.7.7.7', '已发现 2 个出口，同一个目标连问几次出口在轮换'),
+                            ('9.9.9.9 7.7.7.7 - -', '已发现 2 个出口，同一个目标连问几次出口在轮换')):
+            with self.subTest(exits=exits):
+                self.assertEqual(self.run_step(f"""
+                    cal_list() {{ :; }}
+                    stability_check() {{ local ex; for ex in {exits}; do emit S E stab 1.1.1.1 s1 - "$ex" trace - - -; done; }}
+                    run_calibration
+                """), note)
+
+    def test_retest_only_counts_the_exits_it_overturned(self):
+        # 中立回显偶发的那一次也记在 unstable.tsv 里，它不是复测推翻的
+        for kinds, note in (('S', '1 个，复测都通过了'), ('S T', '1 个，1 个出口复测看到的是别的出口，按偶发处理')):
+            with self.subTest(kinds=kinds):
+                self.assertEqual(self.run_step(f"""
+                    analyze() {{
+                      printf 'T\\tP\\tai\\ta.example\\t1.1.1.1\\texit\\n' > "$WORK/once.tsv"
+                      printf '7.7.7.7\\ta.example\\t1.1.1.1\\t8.8.8.8\\t%s\\n' {kinds} > "$WORK/unstable.tsv"
+                    }}
+                    settle_triggers() {{ :; }}
+                    spawn() {{ :; }}
+                    wait_all() {{ :; }}
+                    run_retest
+                """), note)
+
+
 class ArgsTests(unittest.TestCase):
     def run_script(self, *args):
         # 测试里绝不能真去装软件（CI 的机器有免密 sudo）
@@ -1309,6 +1353,101 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(data['exit_pool'], [])
         self.assertEqual([e['ip'] for e in data['exits']], ['8.8.8.8', '9.9.9.9'])
         self.assertEqual(data['targets'][1]['class'], 'static')
+
+    def test_one_odd_reading_of_the_neutral_echo_is_not_a_split(self):
+        # 连问几次里有一次报了别的出口，别的几次都还是默认出口：它们互为复测，那一次按偶发处理。结束前那几次
+        # 问在复测之后，同样不能算成第二个出口
+        for start, end in ((2, None), (5, None), (None, 1), (None, 3)):
+            with self.subTest(start=start, end=end):
+                first, last = ['8.8.8.8'] * 16, ['8.8.8.8'] * 16
+                (first if start else last)[(start or end) - 1] = '7.7.7.7'
+                self.analyze(rows(*self.calibration(), *self.pool_rows(*first), self.direct(),
+                                  *self.pool_rows(*last, phase='e')), [('ai', 'a.example')])
+                data = self.json()
+                self.assertEqual((data['verdict'], data['split'], data['exit_pool']), ('clean', False, []))
+                # 校准 1 次、目标 1 次、连问 31 次，读错的那一次不算
+                self.assertEqual([(e['ip'], e['seen']) for e in data['exits']], [('8.8.8.8', 33)])
+                self.assertEqual([(u['ip'], u['target'], u['retest']) for u in data['unstable_exits']],
+                                 [('7.7.7.7', '1.1.1.1', ['8.8.8.8'])])
+                # 那几次已经互相复测过，不用再排进复测
+                self.assertEqual((self.work / 'once.tsv').read_text(), '')
+        self.assert_verdict('clean')
+        text = self.text()
+        self.check_layout(text.splitlines())
+        self.assertIn('1 个出口只出现过 1 次：复测看到的是别的出口，按偶发处理', text)
+        self.assertIn('7.7.7.7（1.1.1.1），没有算进结论', text)
+        self.assertIn('另有 1 个出口只出现过一次', self.summary())
+
+    def test_odd_neutral_reading_does_not_vouch_for_another_one_off(self):
+        # 中立回显读错的那一次，碰巧和某个目标只见过一次的出口一样：不能因此当成见过两次，那个目标照样要复测
+        path = '10.0.0.2 5.6.7.8'
+        once = ('T', 'P', 'meta', 'f.example', 1, '2.2.2.2', '9.9.9.9', 'meta', '-', '-', path)
+        data = [*self.calibration(), *self.pool_rows('8.8.8.8', '9.9.9.9', '8.8.8.8', '8.8.8.8', '8.8.8.8'), self.direct(), once]
+        names = [('ai', 'a.example'), ('meta', 'f.example')]
+        self.analyze(rows(*data), names)
+        self.run_report(':')
+        self.assertEqual((self.work / 'once.tsv').read_text(), 'T\tP\tmeta\tf.example\t2.2.2.2\texit\n')
+        # 复测看到的是默认出口：两次都是偶发的，只列一次
+        back = ('2.2.2.2', '8.8.8.8', 'meta', '-', '-', path)
+        self.analyze(rows(*data, *self.retests(once, back, back)), names)
+        self.assert_verdict('clean')
+        self.assertEqual([(u['ip'], u['target']) for u in self.json()['unstable_exits']], [('9.9.9.9', 'f.example')])
+        # 复测还是它：是分流，次数里不算中立回显读错的那一次
+        self.analyze(rows(*data, *self.retests(once, None, None)), names)
+        self.assert_verdict('split')
+        data = self.json()
+        self.assertEqual({e['ip']: e['seen'] for e in data['exits']}['9.9.9.9'], 3)
+        self.assertEqual(data['unstable_exits'], [])
+
+    def test_odd_neutral_reading_inside_a_merged_exit_is_not_listed(self):
+        # 分流出口是 9.9.9.0/24 里的两个 IP，合成了一个。中立回显读错的那一次正好也是其中之一：这个出口就在
+        # 报告里，不能同时又说它是偶发的
+        path = '10.0.0.2 5.6.7.8'
+        targets = [('T', 'P', 'meta', f'{c}.example', rd, f'2.2.2.{k}', f'9.9.9.{k}', 'meta', '-', '-', path)
+                   for k, c in ((1, 'f'), (2, 'g')) for rd in (1, 2)]
+        for odd in ('9.9.9.1', '9.9.9.2'):
+            with self.subTest(odd=odd):
+                self.analyze(rows(*self.calibration(), *self.pool_rows('8.8.8.8', odd, '8.8.8.8', '8.8.8.8', '8.8.8.8'), *targets),
+                             [('meta', 'f.example'), ('meta', 'g.example')])
+                data = self.json()
+                self.assertEqual([(e['ip'], e['seen']) for e in data['exits']], [('8.8.8.8', 5), ('9.9.9.1', 4)])
+                self.assertEqual(data['unstable_exits'], [])
+
+    def test_neutral_reading_is_not_voided_on_a_rotating_line(self):
+        # 默认出口在两个网段之间换，三个目标每次都走 9.9.9.9，中立回显有一次也走了它。出口在轮换时那几次读数
+        # 不能互为复测，这一次照算
+        pool = self.pool_rows('8.8.8.8', '8.8.9.9', '9.9.9.9', *['8.8.8.8', '8.8.9.9'] * 6)
+        targets = [('T', ps, 'meta', f'{c}.example', rd, f'2.2.2.{k}', '9.9.9.9', 'meta', '-', '-', '10.0.0.2 5.6.7.8')
+                   for k, c in enumerate('fgh') for ps, rd in (('E', 1), ('P', 1), ('P', 2))]
+        self.analyze(rows(*self.calibration(), *pool, *targets), [('meta', f'{c}.example') for c in 'fgh'])
+        self.assert_verdict('split')
+        data = self.json()
+        self.assertEqual([(e['ip'], e['seen']) for e in data['exits']], [('8.8.8.8', 15), ('9.9.9.9', 10)])
+        self.assertEqual(sorted(e['ip'] for e in data['exit_pool']), ['8.8.8.8', '8.8.9.9'])
+
+    def test_neutral_echo_with_an_exit_of_its_own_is_a_split(self):
+        # 连问的那个回显每次都走 8.8.8.8，别的中立回显和目标都走 9.9.9.9：是按目标分流，那几次读数一次都不作废
+        path = '10.0.0.1 1.2.3.4'
+        others = [*(('C', 'E', 'cal', f'echo{n}.example', 0, f'1.1.2.{n}', '9.9.9.9', 'plain', '-', '-', path) for n in range(3)),
+                  ('T', 'P', 'ai', 'a.example', 1, '1.1.1.2', '9.9.9.9', 'cloudflare', '-', '-', path)]
+        self.analyze(rows(*others, *self.pool_rows(*['8.8.8.8'] * 5), *self.pool_rows(*['8.8.8.8'] * 3, phase='e')), [('ai', 'a.example')])
+        self.assert_verdict('split')
+        self.assertEqual([(e['ip'], e['seen']) for e in self.json()['exits']], [('9.9.9.9', 4), ('8.8.8.8', 8)])
+        # 后几次没拿到回显，只剩一次读数：复测没法重问它，不排进去
+        self.analyze(rows(*others, *self.pool_rows('8.8.8.8', *['-'] * 4)), [('ai', 'a.example')])
+        self.run_report(':')
+        self.assertEqual((self.work / 'once.tsv').read_text(), '')
+
+    def test_baseline_is_the_first_reading_of_the_neutral_echo(self):
+        # 基线问的是同一个回显。基线和连问的头一次是一个出口，后面的都成了另一个：两个出口都见过两次，是换了出口
+        late = [self.direct(f'{c}.example', ip=f'1.1.1.{n}')[:6] + ('8.8.9.9', 'cloudflare', '-', '-', '10.0.0.1 1.2.3.4')
+                for n, c in enumerate('abc', 30)]
+        self.analyze(rows(*self.calibration(), *self.calibration(), *self.pool_rows('8.8.8.8', *['8.8.9.9'] * 15), *late),
+                     [('ai', f'{c}.example') for c in 'abc'])
+        self.assert_verdict('clean')
+        data = self.json()
+        self.assertEqual(sorted(e['ip'] for e in data['exit_pool']), ['8.8.8.8', '8.8.9.9'])
+        self.assertEqual(len(data['exits']), 1)
 
     def test_stable_baseline_is_not_a_pool(self):
         self.analyze(rows(*self.calibration(), *self.pool_rows('8.8.8.8', '8.8.8.8', '8.8.8.8'), self.direct()),
@@ -2449,6 +2588,38 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.run_script(*self.common(), '-j').returncode, 0)
         # 基线一次，开始 5 次，结束 3 次
         self.assertEqual(len(self.requests('https://1.1.1.1/cdn-cgi/trace')), 9)
+
+    def test_one_odd_neutral_echo_is_not_a_split(self):
+        # 中立回显的第 4 次是开始时连问的第 3 次；第 8 次是结束前的第 2 次，那时复测已经做完了
+        self.state_file('exit_for', 'default 8.8.8.8\n')
+        for nth, asked in ((4, 1 + 16 + 3), (8, 1 + 5 + 16)):
+            with self.subTest(nth=nth):
+                self.state_file('exit_once', f'1.1.1.1 7.7.7.7 {nth}\n')
+                (self.state / 'once.1.1.1.1').unlink(missing_ok=True)
+                self.log.unlink(missing_ok=True)
+                result = self.run_script(*self.common(), '-j', '--exit-code')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                data = json.loads(result.stdout)
+                self.assertEqual((data['verdict'], [e['ip'] for e in data['exits']]), ('clean', ['8.8.8.8']))
+                self.assertEqual([(u['ip'], u['target']) for u in data['unstable_exits']], [('7.7.7.7', '1.1.1.1')])
+                self.assertEqual(len(self.requests('https://1.1.1.1/cdn-cgi/trace')), asked)
+
+    def test_sni_baseline_is_asked_again_when_it_looks_odd(self):
+        # 每个域名都和嗅探的基线比，基线读错一次，就像是所有域名都换了出口。ipinfo.io 的头一次回显是校准时问的
+        self.state_file('exit_for', 'default 8.8.8.8\n')
+        self.state_file('doh', 'ipinfo.io 4.4.4.4\n')
+        self.state_file('exit_once', '4.4.4.4 7.7.7.7 2\n')
+        result = self.run_script(*self.common(), '-j')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual((data['sni_test']['baseline'], data['sni_test']['changed']), ('8.8.8.8', 0))
+        self.assertEqual(len(self.requests('https://ipinfo.io/ip')), 3)
+        # 回显服务本来就走另一个出口：连着两次一样，就以它为基线
+        self.state_file('exit_for', 'default 8.8.8.8\n4.4.4.4 9.9.9.9\n')
+        self.log.unlink()
+        data = json.loads(self.run_script(*self.common(), '-j').stdout)
+        self.assertEqual((data['sni_test']['baseline'], data['sni_test']['changed']), ('9.9.9.9', 0))
+        self.assertEqual(len(self.requests('https://ipinfo.io/ip')), 3)
 
     def test_host_rewriting_proxy_is_detected(self):
         # 有透明代理按 HTTP 的 Host 改写目的地时，靠 Host 认 CDN、取回显都不能信

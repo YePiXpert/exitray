@@ -1386,9 +1386,11 @@ run_calibration() {
   STEP_LABEL='校准出口'
   stability_check s 5
   rows_merge
+  # 在不在轮换，和 analyze 用同一个标准：两个出口各出现过两次，或者一共三个，基线算第一次
   local pool
-  pool=$(awk -F'\t' '$1 == "S" && $7 != "-" && !s[$7]++ { n++ } END { print n + 0 }' "$WORK/rows.tsv")
-  if (( pool > 1 )); then
+  pool=$(awk -F'\t' -v b="$BASE_IP" 'BEGIN { s[b] = n = 1 } $1 == "S" && $7 != "-" { if (++s[$7] == 1) n++; if (s[$7] == 2) t++ }
+    END { print (t >= 2 || n >= 3) ? 1 : 0 }' "$WORK/rows.tsv")
+  if (( pool )); then
     step_end "已发现 $(exits_so_far) 个出口，同一个目标连问几次出口在轮换"
   else
     step_end "已发现 $(exits_so_far) 个出口"
@@ -1703,7 +1705,8 @@ run_retest() {
   # 一次，没能确认）。分开说，免得“0 个被推翻”读成“都确认了”
   local note gone open dead
   note="$count 个"
-  gone=$(ui_lines "$WORK/unstable.tsv")
+  # 中立回显连问几次里偶发的那一次也记在 unstable.tsv 里，它不是这一步复测出来的
+  gone=$(awk -F'\t' '$5 != "S" { n++ } END { print n + 0 }' "$WORK/unstable.tsv")
   open=$(awk -F'\t' '$4 != 1 && $3 + 0 <= 1 { n++ } END { print n + 0 }' "$WORK/exits.tsv")
   dead=$(awk -F'\t' '$17 == "partial" || $17 == "dead" { n++ } END { print n + 0 }' "$WORK/targets.tsv")
   (( gone == 0 )) || note+="，$gone 个出口复测看到的是别的出口，按偶发处理"
@@ -1760,12 +1763,18 @@ sniff_batch() {
 # 有应答却不是回显，是连接被按 TLS 域名转去了别的服务器。这一步也不发明文 DNS
 run_sniff() {
   (( USE_SNIFF )) || return 0
-  local base changed
+  local base='' last try changed
   SNI_IP=$IPINFO_IP
   # 经代理时 ipinfo 没有钉 IP，这里单独解析一次；HTTP 代理钉不住 IP，下面拿不到基线就不测
   [[ -n $SNI_IP ]] || SNI_IP=$(doh ipinfo.io '' | head -1)
   [[ -n $SNI_IP ]] || return 0
-  base=$(pinned ipinfo.io "$SNI_IP" https://ipinfo.io/ip | extract plain)
+  # 每个域名都要和这个基线比，它读错一次，就像是所有域名都换了出口。和一开始的出口不一样就再问，
+  # 连着两次一样才算数，最多问三次
+  for try in 1 2 3; do
+    last=$base
+    base=$(pinned ipinfo.io "$SNI_IP" https://ipinfo.io/ip | extract plain)
+    [[ $base != "$BASE_IP" && $base != "$last" ]] || break
+  done
   [[ -n $base ]] || return 0
   printf 'sniff_base\t%s\n' "$base" >> "$WORK/env.tsv"
   # 先每个分类抽两个
@@ -2268,8 +2277,8 @@ END {
   # 出口池：同一个中立回显连问几次（S 行），目标没变而出口不止一个，就是出口在轮换。这些出口
   # 合成一个来看，后面的判断都当它们是同一个出口；和它们同一个 /24 的出口多半也在池里。
   # 有两个出口各出现过两次，或者一共出现过三个，才算在轮换：只多冒出来一个、又只有一次，可能是偶发的
-  # 读数，那个出口也许正是别的目标的分流出口，不能因此并进默认出口
-  nstab = 0; ndist = 0
+  # 读数，那个出口也许正是别的目标的分流出口，不能因此并进默认出口。基线是最早问它的那一次，也算在内
+  nstab = 0; ndist = 1; STAB[BASE] = 1
   for (i = 1; i <= n; i++) if (KD[i] == "S" && EX[i] != "-") { if (++STAB[EX[i]] == 1) ndist++ }
   for (e in STAB) if (STAB[e] >= 2) nstab++
   if (nstab >= 2 || ndist >= 3) {
@@ -2300,6 +2309,16 @@ END {
     if (v > best || (v == best && e == BASE)) { best = v; DEF = e }
   }
 
+  # 连问中立回显的那几次，问的是同一个目标，互为复测。不是在轮换，却有一次和别的都不一样，那一次就是偶发的：
+  # 读数作废，也不能给别的目标只见过一次的出口作证。基线算在内，不在轮换时这样的读数最多一个
+  odd = 0
+  if (canon == "")
+    for (i = 1; i <= n; i++) if (KD[i] == "S" && EX[i] != "-" && EX[i] != DEF && STAB[EX[i]] == 1) odd = i
+  if (odd) {
+    oddx = EX[odd]; EX[odd] = "-"; EV[odd] = "unknown"
+    if (--SEENX[oddx] == 0) delete SEENX[oddx]
+  }
+
   # 非默认出口里同一个 /24 的几个 IP 合成一个出口。CGNAT、WARP 这类出口是一个地址池，每条连接都可能
   # 换一个 IP；不合并的话一个出口会被数成好几个，每个又都只回显过一两次，像是偶发的读数。
   # 和默认出口同网段的不在这里并：那要靠连问几次中立回显来判断（上面的出口池）
@@ -2326,7 +2345,7 @@ END {
   fo = OUT "/once.tsv"; fu = OUT "/unstable.tsv"
   for (i = 1; i <= n; i++) {
     e = EX[i]
-    if (EV[i] != "direct" || e == DEF || SEENX[e] != 1) continue
+    if (EV[i] != "direct" || KD[i] == "S" || e == DEF || SEENX[e] != 1) continue
     if (RD[i] ~ /^r/) { GONE[i] = 1; continue }
     tried = 0; saw = ""; alt = "-"
     for (j = 1; j <= n; j++) {
@@ -2338,7 +2357,8 @@ END {
     }
     if (tried == 0) { print KD[i], PS[i], CT[i], NM[i], IP[i], "exit" > fo; QX[KD[i], PS[i], NM[i], IP[i]] = 1 }
     else if (saw != "") {
-      print e, NM[i], IP[i], saw > fu
+      print e, NM[i], IP[i], saw, KD[i] > fu
+      if (e == oddx) oddx = ""
       EX[i] = alt
       if (alt == "-") EV[i] = "unknown"
     }
@@ -2394,6 +2414,8 @@ END {
       if (is_private(h[j])) PRIVN[j]++
     }
   }
+  # 中立回显偶发的那一次，别处也没有站得住的读数时，和复测推翻的出口一样列出来
+  if (oddx != "" && !(((oddx in ALIAS) ? ALIAS[oddx] : oddx) in SEENX)) print oddx, NM[odd], IP[odd], BASE, "S" > fu
   # 内网段有多深：过半的已确认路径在这一跳还是内网地址。改道只在它后一跳以内看，至少看前 3 跳
   INB = 0
   for (j = 1; j <= 8; j++) if ((j in ALLN) && PRIVN[j] * 2 >= ALLN[j]) INB = j
