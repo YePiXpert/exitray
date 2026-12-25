@@ -2973,6 +2973,9 @@ END {
   down = (ENVV["sysdns_down"] == 1)
   proxy = (ENVV["proxy"] != "-" && ENVV["proxy"] != "")
   PH = proxy ? "节点 DNS" : "系统 DNS"
+  # 只测 IPv4。本机还有 IPv6 出口时，支持 IPv6 的网站一般优先走它，结论要写明只管 IPv4
+  v6 = (("ipv6" in ENVV) && ENVV["ipv6"] != "-")
+  V4 = v6 ? "IPv4 " : ""
   nets()
   # 运营商查不到的出口不参与比较，不能算作“相同”或“不同”
   nother = 0; norg = 0
@@ -3008,7 +3011,7 @@ END {
   # ---------- 结论。判断在 judge 里做，这里只管怎么说 ----------
   # 只找到一个出口时，有目标证据不足，或有网段的路由改了道，都不能说“出口没有分流”：改了道的流量
   # 可能从没发现的出口出去
-  nosplit = (nopen + ndivnet > 0) ? "没发现第二个出口" : "出口没有分流"
+  nosplit = (nopen + ndivnet > 0) ? "没发现第二个出口" : V4 "出口没有分流"
   if (V == "split") {
     kind = "bad"; label = "有分流"
     head = "发现 " nx " 个出口"
@@ -3029,7 +3032,7 @@ END {
     else head = "没发现第二个出口，但 " nopen "/" nt " 个目标证据不足，不能排除分流"
   } else {
     kind = "ok"; label = "无分流"
-    head = "未发现分流，能确认的目标都从 " maskall(XI[1]) " 出去"
+    head = V4 "未发现分流，能确认的目标都从 " maskall(XI[1]) " 出去"
   }
   print "  " pill(kind, label) " " B head R
   print ""
@@ -3043,7 +3046,7 @@ END {
     # 和抬头一样：有证据不足的目标、有改了道的网段，都不说“无分流”
     T1[1] = YEL "? 未见分流" R; T2[1] = "1 个出口"; T3[1] = DIM (nopen > 0 ? nopen " 个待确认" : ndivnet " 个网段改道") R
   }
-  else { T1[1] = GRN "✓ 无分流" R; T2[1] = "1 个出口"; T3[1] = DIM maskall(XI[1]) R }
+  else { T1[1] = GRN "✓ " V4 "无分流" R; T2[1] = "1 个出口"; T3[1] = DIM maskall(XI[1]) R }
 
   if (proxy) { T1[2] = DIM "- 由节点解析" R; T2[2] = DIM "经代理时不测" R; T3[2] = "" }
   else {
@@ -3177,6 +3180,12 @@ END {
   if (nunk > 0) { if (!NOTES++) print ""; note("info", "未知", nunk " 个目标无法确认出口") }
   if (nweak > 0) { if (!NOTES++) print ""; note("info", "弱推断", nweak " 个目标只有弱推断：路由在内网段改了道，可能走了没发现的出口") }
   if (ndead - ndeadover > 0) { if (!NOTES++) print ""; note("info", "没测成", (ndead - ndeadover) " 个目标解析失败或连不上，不影响结论") }
+  # 这一条图片里也有，不写地址；地址在“其他检查”里
+  if (v6) {
+    if (!NOTES++) print ""
+    note("warn", "IPv6", "本机还有 IPv6 出口，这次没测：上面的结论只管 IPv4")
+    more("支持 IPv6 的网站一般优先走 IPv6，它们从哪里出去要另外看")
+  }
 
   # ---------- 出口 ----------
   sec("出口", nx " 个" (np > 1 ? " · 默认出口是 " np " 个 IP 的出口池" : ""))
@@ -3408,7 +3417,7 @@ END {
     else if (!proxy && ENVV["use_route"] == 1) chk("路由探测", "info", ENVV["tracer"])
     if ("ipv6" in ENVV) {
       if (ENVV["ipv6"] == "-") chk("IPv6", "info", "没有 IPv6 出口")
-      else chk("IPv6", "warn", ENVV["ipv6"] "：支持 IPv6 的目标可能从这里出去，本次只测 IPv4")
+      else chk("IPv6", "warn", ENVV["ipv6"] "：支持 IPv6 的目标一般优先从这里出去，本次只测 IPv4")
     }
     if (proxy) chk("经代理", "info", ENVV["proxy"] "：只有回显证据，不回显的目标显示未知")
   }
@@ -3558,8 +3567,11 @@ END {
   V = ENVV["verdict"]
   nblock = ENVV["n_dnsblock"] + 0; nfake = ENVV["n_fakeip"] + 0; nweak = ENVV["n_weak"] + 0
   nopen = ENVV["n_unknown"] + nweak + nfake
+  # 本机还有 IPv6 出口时，结论写明只管 IPv4（和文字报告一样）。地址不写进分享的报告
+  v6note = (("ipv6" in ENVV) && ENVV["ipv6"] != "-") ? "本机还有 IPv6 出口，这次没测；支持 IPv6 的网站一般优先走 IPv6" : ""
+  V4 = (v6note != "") ? "IPv4 " : ""
   # 有目标证据不足，或有目标的路由改了道，不能说“出口没有分流”（和文字报告的抬头一样）
-  nosplit = (nopen + ndiv > 0) ? "没发现第二个出口" : "出口没有分流"
+  nosplit = (nopen + ndiv > 0) ? "没发现第二个出口" : V4 "出口没有分流"
   nother = 0; norg = 0
   for (j = 1; j <= nx; j++) if (XORG[j] == "-") norg++
   if (XORG[1] != "-")
@@ -3569,7 +3581,7 @@ END {
   else if (V == "blocked") verdict = nosplit "，但有目标连不上，像是被按 IP 拦截"
   else if (V == "inconclusive" && ENVV["sysdns_down"] == 1) verdict = "没发现第二个出口，但系统 DNS 用不了，不能排除分流"
   else if (V == "inconclusive") verdict = "没发现第二个出口，但 " nopen "/" nt " 个目标证据不足，不能排除分流"
-  else verdict = "未发现分流"
+  else verdict = V4 "未发现分流"
   dnsnote = ""
   if (ENVV["dns_hijack"] == 1) dnsnote = "53 端口被上游劫持"
   if (nblock > 0 && ENVV["sysdns_down"] != 1) dnsnote = dnsnote (dnsnote == "" ? "" : "，") nblock " 个目标被 DNS 屏蔽"
@@ -3604,6 +3616,7 @@ END {
     if (dnsnote != "") print "DNS：" dnsnote
     if (sninote != "") print "SNI：" sninote
     if (ipnote != "") print "逐 IP：" ipnote
+    if (v6note != "") print "IPv6：" v6note
     for (j = 1; j <= nx; j++) print exit_line(j)
     for (c = 1; c <= nc; c++) if (CO[c] in CCOUNT) print CL[CO[c]] "：" cat_line(CO[c])
     if (trig != "") print "明文 DNS 触发：" trig
@@ -3625,6 +3638,7 @@ END {
   if (dnsnote != "") print "- DNS：" dnsnote
   if (sninote != "") print "- SNI：" sninote
   if (ipnote != "") print "- 逐 IP：" ipnote
+  if (v6note != "") print "- IPv6：" v6note
   if (trig != "") print "- 明文 DNS 触发：" trig
   if (nflip + nrel + nstatic > 0) print "- " nflip + 0 " 个目标由明文 DNS 触发，" nrel + 0 " 个目标随系统 DNS 的解析走分流，" nstatic + 0 " 个目标在分流名单内"
   print ""

@@ -72,6 +72,8 @@ curl -fsSLO https://raw.githubusercontent.com/YePiXpert/exitray/main/exitray.sh
 
 DNS 异常和 IP 拦截的结论里，只有能测的目标都有确凿证据、也没有网段被改道时，才写“出口没有分流”；否则写“没发现第二个出口”：改了道的流量可能从没发现的出口出去。
 
+只测 IPv4。本机还有 IPv6 出口时，支持 IPv6 的网站一般优先走 IPv6，它们从哪里出去这里没有测。这时结论会写明只管 IPv4，例如“IPv4 未发现分流”，要点里也有一条提醒；`verdict` 和退出码不变，同样只管 IPv4。
+
 `verdict` 是 JSON 里的字段；退出码要加 `--exit-code` 才按结论给，见[定时检查和 JSON](#定时检查和-json)。
 
 > [!IMPORTANT]
@@ -444,6 +446,7 @@ JSON 里 `split` 只表示有没有发现第二个出口，没发现不等于没
 - 目标的 `reach` 汇总成 `ok`、`partial`、`dead`，`split_by_ip` 表示几个 IP 走了不同出口，`dns_flip` 表示同一个 IP 在明文查询之后换了出口，`sni_exit_id` 是换了 SNI 之后走的出口（没变或没抽到是 `null`）。`sni_test` 里的 `changed` 和 `moved` 是出口变了、连接被转去别处的域名数。
 - `exit_pool` 是默认出口为出口池时池里的 IP，它们在 `exits` 里合成了一个。非默认出口是地址池时，池里的 IP 在那个出口自己的 `pool` 里。`unstable_exits` 是只出现过一次、复测时没有再出现的出口，不算进 `exits`，也不影响 `verdict`。
 - `intercepted` 表示有透明代理改写连接，`system_dns_down` 表示系统 DNS 基本用不了。
+- `ipv6` 是本机的 IPv6 出口，没有、或者经代理没有测时是 `null`。有值时要留意：`split`、`verdict` 和退出码只说明 IPv4 的情况。
 - `dns_trigger_test` 里测不了的条目，`untestable` 写明卡在哪一步：`mismatch` 明文应答里没有外地节点的 IP，`noecho` 拿不到回显，`nofar` 查不到外地节点的 IP。
 
 ## 局限
@@ -455,7 +458,7 @@ JSON 里 `split` 只表示有没有发现第二个出口，没发现不等于没
 - 出口池要靠同一个目标连问几次才看得出来。按目标 IP 散列的负载均衡，同一个目标的出口是稳定的，会被看成按 IP 分流；这时几个出口通常属于同一个运营商，线路也相同。
 - 路由和默认出口的线路一样、所有 IP 都连不上的目标，从一个地方分不清是目标挂了还是被拦截，只列出来，不影响结论。
 - 同一个 /24 里的几个非默认出口会合成一个。它们如果其实是两条不同的线路，报告里看不出这个区别。
-- 只测 IPv4。IPv6 只显示有没有，UDP 只看 DNS 查询这一项。
+- 只测 IPv4。IPv6 只看本机有没有出口：有的话，支持 IPv6 的网站一般优先走 IPv6，报告里的出口对它们不适用。UDP 只看 DNS 查询这一项。
 - 回显依赖第三方页面，页面改版后对应目标会退回路由推断。
 - Facebook 对部分机房 IP 会把诊断页跳转到登录页，这时 Meta 也只能靠路由推断。
 - 地区清单只有 tw、hk、us 在当地实测过，其余只确认过域名能解析。`tracepath` 只用样例输出验证过解析。

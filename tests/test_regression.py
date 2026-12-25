@@ -578,6 +578,52 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn('1 个网段改道', text)
         self.assertNotIn('无分流', text)
 
+    V6 = '2001:db8::7'
+
+    def test_conclusion_is_limited_to_ipv4_when_the_machine_has_ipv6(self):
+        # 只测 IPv4。机器还有 IPv6 出口时，支持 IPv6 的网站多半不从报告里的出口出去，结论不能说得像都测过
+        self.analyze(rows(*self.calibration(), self.direct()), [('ai', 'a.example')], env=f'ipv6\t{self.V6}\n')
+        self.assert_verdict('clean')
+        self.assertEqual(self.json()['ipv6'], self.V6)
+        for call in ('report_text', 'BRIEF=1 report_text', 'REPORT_SHARE=1 report_text'):
+            report = self.run_report(call)
+            self.assertIn('【无分流】 IPv4 未发现分流，能确认的目标都从 8.8.', report, call)
+            self.assertIn('│ ✓ IPv4 无分流 ', report, call)
+            self.assertIn('  ! IPv6      本机还有 IPv6 出口，这次没测', report, call)
+        self.check_layout(self.text().splitlines())
+        self.assertIn('结论：IPv4 未发现分流', self.summary())
+        self.assertIn('IPv6：本机还有 IPv6 出口，这次没测', self.summary())
+        self.assertIn('**结论：IPv4 未发现分流**', self.markdown())
+        self.assertIn('- IPv6：本机还有 IPv6 出口，这次没测', self.markdown())
+        # 地址只写在给自己看的完整报告里
+        self.assertIn(self.V6, self.text())
+        for report in (self.run_report('REPORT_SHARE=1 report_text'), self.summary(), self.markdown()):
+            self.assertNotIn(self.V6, report)
+
+    def test_ipv6_wording_with_other_findings(self):
+        # 证据都确凿时才说“IPv4 出口没有分流”；抬头写得最长的时候也不能超宽
+        names = [('meta', f'f{k}.example') for k in range(12)]
+        rs = [*self.calibration()]
+        for k, (_, name) in enumerate(names):
+            rs.append(('T', 'P', 'meta', name, 1, f'57.144.{k}.1', '8.8.8.8', 'meta', '-', '-', '10.0.0.1 1.2.3.4', 'ok'))
+            rs.append(('T', 'E', 'meta', name, 1, f'31.13.{k}.1', '-', '-', '000', '-', '10.0.0.1 1.2.3.4', 'dead'))
+            rs += [('T', 'E', 'meta', name, r, f'31.13.{k}.1', '-', '-', '-', '-', '-', 'dead') for r in ('r1', 'r2')]
+        self.analyze(rows(*rs), names, env=f'dns_hijack\t1\nipv6\t{self.V6}\n')
+        self.assert_verdict('dns_tampered')
+        text = self.text()
+        self.assertIn('IPv4 出口没有分流，但 DNS 被动了手脚，还有 12 个目标被按 IP 拦', text)
+        self.assertEqual([l for l in text.splitlines() if cells(l) > 78], [])
+        self.assertIn('结论：IPv4 出口没有分流，但 DNS 被动了手脚', self.summary())
+
+    def test_wording_without_an_ipv6_exit(self):
+        # 没有 IPv6 出口，或者经代理没有测这一项：和 IPv6 有关的话一句都不加
+        for env in ('ipv6\t-\n', ''):
+            self.analyze(rows(*self.calibration(), self.direct()), [('ai', 'a.example')], env=env)
+            self.assertIn('【无分流】 未发现分流，能确认的目标都从 8.8.8.8 出去', self.text())
+            for report in (self.run_report('BRIEF=1 report_text'), self.summary(), self.markdown()):
+                self.assertNotIn('IPv', report)
+        self.assertNotIn('IPv6', self.text())
+
     def test_partly_blocked_target_is_not_also_listed_as_untested(self):
         # 系统 DNS 那一轮正好只测到连不上的 IP，加密 DNS 测到的 IP 连得上：这个目标已经算进“部分 IP 连不上”，
         # 不能再说它“解析失败或连不上，不影响结论”
