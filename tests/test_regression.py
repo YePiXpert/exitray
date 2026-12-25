@@ -1449,6 +1449,41 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(sorted(e['ip'] for e in data['exit_pool']), ['8.8.8.8', '8.8.9.9'])
         self.assertEqual(len(data['exits']), 1)
 
+    def test_exit_that_changes_during_calibration_is_one_default_exit(self):
+        # 校准的那几秒里换了出口（重拨）：连问的几次全在换了之后，基线和校准头几个回显还是原来的出口
+        path = '10.0.0.1 1.2.3.4'
+        echoes = [('C', 'E', 'cal', f'echo{n}.example', 0, f'1.1.2.{n}', '8.8.8.8' if n < 4 else '9.9.9.9', 'plain', '-', '-', path)
+                  for n in range(8)]
+        after = self.pool_rows(*['9.9.9.9'] * 16)
+
+        def target(name, ip, exit_ip):
+            return ('T', 'P', 'ai', name, 1, ip, exit_ip, 'cloudflare', '-', '-', path)
+
+        names = [('ai', 'a.example'), ('ai', 'b.example')]
+        self.analyze(rows(*echoes, *after, target('a.example', '1.1.1.2', '9.9.9.9'), target('b.example', '1.1.1.3', '9.9.9.9')), names)
+        self.assert_verdict('clean')
+        data = self.json()
+        self.assertEqual(sorted(e['ip'] for e in data['exit_pool']), ['8.8.8.8', '9.9.9.9'])
+        self.assertEqual({t['class'] for t in data['targets']}, {'none'})
+        # 校准完还有目标走原来的出口：不是重拨，是中立回显自己被分流了，不能并成一个
+        self.analyze(rows(*echoes, *after, target('a.example', '1.1.1.2', '8.8.8.8'), target('b.example', '1.1.1.3', '9.9.9.9')), names)
+        self.assert_verdict('split')
+        data = self.json()
+        self.assertEqual((data['exit_pool'], sorted(e['ip'] for e in data['exits'])), ([], ['8.8.8.8', '9.9.9.9']))
+
+    def test_odd_baseline_is_not_a_change_of_address(self):
+        # 只有基线读错了，别的中立回显都没见过那个出口：不是换了出口，不能并成出口池
+        path = '10.0.0.1 1.2.3.4'
+        data = [*(('C', 'E', 'cal', f'echo{n}.example', 0, f'1.1.2.{n}', '9.9.9.9', 'plain', '-', '-', path) for n in range(3)),
+                *self.pool_rows(*['9.9.9.9'] * 5), ('T', 'P', 'ai', 'a.example', 1, '1.1.1.2', '9.9.9.9', 'cloudflare', '-', '-', path)]
+        self.analyze(rows(*data), [('ai', 'a.example')])
+        self.assert_verdict('clean')
+        self.assertEqual((self.json()['exit_pool'], [e['ip'] for e in self.json()['exits']]), ([], ['9.9.9.9']))
+        # 校准时有一家 CDN 的回显也见过它：那可能是按目标分流，要复测，不能并进默认出口
+        self.analyze(rows(*data, ('C', 'E', 'cal', 'cdn.example', 0, '1.1.3.1', '8.8.8.8', 'fastly', '-', '-', path)), [('ai', 'a.example')])
+        self.assertEqual(self.json()['exit_pool'], [])
+        self.assertEqual((self.work / 'once.tsv').read_text(), 'C\tE\tcal\tcdn.example\t1.1.3.1\texit\n')
+
     def test_stable_baseline_is_not_a_pool(self):
         self.analyze(rows(*self.calibration(), *self.pool_rows('8.8.8.8', '8.8.8.8', '8.8.8.8'), self.direct()),
                      [('ai', 'a.example')])
