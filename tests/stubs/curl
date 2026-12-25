@@ -4,7 +4,7 @@
 #   exit_for     每行“IP 出口”：回显服务按被钉住的 IP 报访问者 IP，default 行是默认值
 #   exit_once    一行“IP 出口”：这个 IP 头一次回显报这个出口，之后恢复正常，模拟偶发的出口
 #   exit_after   每行“IP N 出口”：这个 IP 前 N 次回显照常，之后报这个出口，模拟过一会儿才生效的名单
-#   pool         一行几个出口：每次回显轮流报其中一个，模拟出口池或多线负载均衡
+#   pool         一行几个出口：每次回显轮流报其中一个，模拟出口池或多线负载均衡。exit_for 里写了的 IP 不轮换
 #   doh          每行“域名 IP [IP...]”：Google DoH 的应答，没写的域名解析成 8.8.4.4
 #   doh_cf       每行“域名 IP [IP...]”：Cloudflare DoH 的应答，没写的和 Google 一样
 #   doh_far      每行“域名 IP”：带外地 ECS 查询时的应答，触发测试用
@@ -52,7 +52,7 @@ lookup_all() { awk -v k="$2" '$1 == k { for (i = 2; i <= NF; i++) print $i; exit
 exit_of() {
   local r n
   # 出口池：每次回显轮到下一个
-  if [[ -s $STUB_DIR/pool ]]; then
+  if [[ -s $STUB_DIR/pool && -z $(lookup exit_for "$1") ]]; then
     echo >> "$STUB_DIR/pool.hits"
     n=$(wc -l < "$STUB_DIR/pool.hits")
     awk -v n="$n" '{ print $((n - 1) % NF + 1); exit }' "$STUB_DIR/pool"

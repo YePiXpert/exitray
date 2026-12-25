@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import signal
@@ -1257,9 +1258,9 @@ class AnalyzeTests(unittest.TestCase):
                      [('bank', 'b.example')])
         self.assertEqual(self.json()['targets'][0]['system_dns']['evidence'], 'inferred')
 
-    def pool_rows(self, *exits):
-        """同一个中立回显连问几次看到的出口。"""
-        return [('S', 'E', 'stab', '1.1.1.1', f's{k}', '-', ex, 'trace', '-', '-', '-') for k, ex in enumerate(exits, 1)]
+    def pool_rows(self, *exits, phase='s'):
+        """同一个中立回显连问几次看到的出口。开始时问的是 s，结束时再问的是 e。"""
+        return [('S', 'E', 'stab', '1.1.1.1', f'{phase}{k}', '-', ex, 'trace', '-', '-', '-') for k, ex in enumerate(exits, 1)]
 
     def test_rotating_exit_pool_is_one_default_exit(self):
         # 同一个目标连问几次，出口在两个 IP 之间换：是出口池或多线负载均衡，不是按目标分流。
@@ -1315,6 +1316,184 @@ class AnalyzeTests(unittest.TestCase):
         self.assert_verdict('clean')
         self.assertEqual(self.json()['exit_pool'], [])
         self.assertNotIn('出口池', self.text())
+
+    @staticmethod
+    def exit_pool(size):
+        """池里的出口各在各的 /24，头一个是基线看到的那个。"""
+        return ['8.8.8.8', *(f'8.{10 + k // 200}.{k % 200}.7' for k in range(size - 1))]
+
+    def rotating_run(self, pool, split=lambda k, turn: None, odd=None, count=40, seed=1, sniff_base=None):
+        """默认出口在 pool 里随机换的线路，一次完整检测留下的读数，analyze 要求的复测也照着补上。
+        split(k, turn) 是第 k 个目标第 turn 次被问时走的分流出口，None 是走默认出口：0 是加密 DNS，1、2 是
+        两轮系统 DNS，3、4 是复测。odd 是开始时连问中立回显，偶然冒出来一次的出口。sniff_base 是 SNI 嗅探
+        的基线，不写就从池里取一个。返回看到过的全部出口。
+        """
+        r = random.Random(seed)
+        names = [('ai', f't{k}.example') for k in range(count)]
+
+        def draw():
+            return pool[int(r.random() * len(pool))]  # 只用 random()，它的序列在各个 Python 版本里都一样
+
+        def ask(k, ps, round_, turn):
+            other = split(k, turn)
+            return ('T', ps, 'ai', f't{k}.example', round_, f'1.1.{k}.2', other or draw(), 'cloudflare', '-', '-',
+                    self.B_PATH if other else '10.0.0.1 1.2.3.4', 'ok')
+
+        def sni(name, round_):
+            return ('N', 'E', 'ai', name, round_, self.SNI_IP, draw(), 'plain', '200', '-', '-')
+
+        first = [draw() for _ in range(16)]
+        if odd:
+            first[3] = odd
+        data = [*self.calibration(draw()), *self.pool_rows(*first)]
+        data += [ask(k, 'E', 1, 0) for k in range(count)]
+        data += [ask(k, 'P', turn, turn) for turn in (1, 2) for k in range(count)]
+        sniffed = [sni(name, 0) for _, name in names[:12]]
+        data += sniffed
+        settings = dict(env=f'sniff_base\t{sniff_base or draw()}\n', sniff=''.join(f'{x[3]}\t{x[6]}\t200\n' for x in sniffed))
+        self.analyze(rows(*data), names, **settings)
+        self.run_report(':')
+        for line in sorted(set((self.work / 'once.tsv').read_text().splitlines())):
+            kind, ps, _, name, _, _ = line.split('\t')
+            for n in (1, 2):
+                if kind == 'T':
+                    data.append(ask(int(name[1:-len('.example')]), ps, f'r{n}', 2 + n))
+                elif kind == 'N':
+                    data.append(sni(name, f'r{n}'))
+        data += self.pool_rows(*(draw() for _ in range(16)), phase='e')
+        self.analyze(rows(*data), names, **settings)
+        return {row[6] for row in data}
+
+    def test_exit_pool_too_large_to_see_whole_is_still_one_exit(self):
+        # 中立回显只问二三十次，池子一大就问不全。没问到的、只问到一次的出口也在池里，不是分流
+        for size, count, seeds in ((6, 40, (1,)), (12, 40, (1,)), (60, 12, (1, 2, 3)), (300, 40, (1,))):
+            for seed in seeds:
+                with self.subTest(size=size, count=count, seed=seed):
+                    # SNI 嗅探的基线也是池里的一个，别处都没见过它
+                    seen = self.rotating_run(self.exit_pool(size), count=count, seed=seed, sniff_base='8.9.9.9')
+                    data = self.json()
+                    self.assertEqual((data['verdict'], len(data['exits'])), ('clean', 1))
+                    self.assertEqual({e['ip'] for e in data['exit_pool']}, seen)
+                    self.assertEqual(data['unstable_exits'], [])
+                    self.assertEqual({t['class'] for t in data['targets']}, {'none'})
+                    self.assertEqual(data['sni_test']['changed'], 0)
+        self.assert_verdict('clean')
+        lines = self.text().splitlines()
+        self.check_layout(lines)
+        self.assertIn('  【无分流】 未发现分流，能确认的目标都从同一个出口池出去', lines)
+
+    def test_neutral_echo_that_never_repeats_is_a_pool(self):
+        # 池子大到每次问都是没见过的出口，没有哪个出现过两次，也是在轮换
+        self.analyze(rows(*self.calibration(), *self.pool_rows(*(f'8.8.{n}.7' for n in range(20, 25))),
+                          *(self.direct(f'{c}.example', ip=f'1.1.1.{n}')[:6] + (f'8.8.{n}.7', 'cloudflare', '-', '-', '10.0.0.1 1.2.3.4')
+                            for n, c in enumerate('abc', 30))), [('ai', f'{c}.example') for c in 'abc'])
+        self.assert_verdict('clean')
+        self.assertEqual(len(self.json()['exit_pool']), 9)
+
+    def test_split_next_to_an_exit_pool_is_kept(self):
+        # 每五个目标里有一个走 9.9.9.9，其余的走默认的出口池。池子问不全也不能把 9.9.9.9 并进去
+        def listed(k):
+            return '9.9.9.9' if k % 5 == 0 else None
+
+        cases = [
+            # 说明、池子大小、目标数、谁在什么时候走 9.9.9.9、它碰巧也在中立回显里冒出来过一次
+            ('一直走', (2, 8, 20), 40, lambda k, turn: listed(k), None),
+            ('中立回显也碰到过一次', (2, 8, 20), 40, lambda k, turn: listed(k), '9.9.9.9'),
+            ('明文查询之后才走', (2, 8, 20), 40, lambda k, turn: listed(k) if turn >= 1 else None, None),
+            ('名单第二轮才生效', (2, 8, 20), 40, lambda k, turn: listed(k) if turn >= 2 else None, None),
+            # 中立回显基本问全了：复测时名单已经过期，回到默认出口，不能算 9.9.9.9 也在轮换
+            ('复测时名单过期了', (2, 4, 8), 10, lambda k, turn: listed(k) if turn in (1, 2) else None, None),
+        ]
+        for what, sizes, count, split, odd in cases:
+            for size in sizes:
+                with self.subTest(what, size=size):
+                    self.rotating_run(self.exit_pool(size), split, odd, count)
+                    data = self.json()
+                    self.assertEqual(data['verdict'], 'split')
+                    self.assertEqual([e['ip'] for e in data['exits']], ['8.8.8.8', '9.9.9.9'])
+                    self.assertNotIn('9.9.9.9', [e['ip'] for e in data['exit_pool']])
+                    self.assertEqual({t['name'] for t in data['targets'] if t['class'] != 'none'},
+                                     {f't{k}.example' for k in range(0, count, 5)})
+
+    def test_split_exits_that_rotate_are_not_merged_into_the_default_pool(self):
+        # 分流的目标自己也从一个池子出去，几个 IP 不在同一个 /24。它和默认的出口池是两回事，
+        # 哪怕其中一个碰巧在中立回显里也冒出来过一次
+        other = [f'9.9.{n}.9' for n in range(4)]
+        for odd in (None, other[0]):
+            self.rotating_run(self.exit_pool(4), lambda k, turn: other[(k // 5 + turn) % 4] if k % 5 == 0 else None, odd)
+            data = self.json()
+            self.assertEqual(data['verdict'], 'split')
+            self.assertEqual(sorted(e['ip'] for e in data['exits']), ['8.8.8.8', *other])
+            self.assertEqual(len(data['exit_pool']), 4)
+
+    def test_which_readings_show_that_an_exit_rotates(self):
+        # 默认出口在 8.8.8.x 和 8.8.9.x 之间换。别的出口算在池里还是算分流，看同一个目标、同一个 IP 先后
+        # 走了哪里
+        settled = ('8.8.8.8', '8.8.9.9', '8.8.8.8', '8.8.9.9')   # 池子问全了
+        partly = (*settled, '8.8.7.7')                           # 还有只问到过一次的
+        early, late = [('a', 'E', 1, '7.7.7.7'), ('b', 'E', 1, '7.7.7.7')], [('a', 'P', 1, '8.8.9.9'), ('b', 'P', 1, '8.8.8.8')]
+        back = [('a', 'P', 1, '7.7.7.7'), ('b', 'P', 1, '7.7.7.7'), ('a', 'P', 'r1', '8.8.9.9'), ('a', 'P', 'r2', '8.8.8.8')]
+        cases = [
+            # 说明、中立回显、读数（目标 解析方式 轮次 出口 [IP]）、结论
+            ('加密 DNS 时走它，系统 DNS 时同一个 IP 走默认', settled, early + late, 'clean'),
+            ('不是同一个 IP，可能是按 IP 分流', settled, early + [(*x, '1.1.2.1') for x in late], 'split'),
+            ('先走默认、后走它，可能是名单刚生效', settled,
+             [('a', 'E', 1, '8.8.9.9'), ('b', 'E', 1, '8.8.8.8'), ('a', 'P', 1, '7.7.7.7'), ('b', 'P', 1, '7.7.7.7')], 'split'),
+            ('池子问全了，复测时走默认，可能是名单过期了', settled, back, 'split'),
+            ('池子没问全，复测时走默认，多半是在轮换', partly, back, 'clean'),
+            ('换 SNI 和名单无关，复测时走默认就是在轮换', settled,
+             [*late, ('a', 'N', 0, '7.7.7.7'), ('b', 'N', 0, '7.7.7.7'), ('a', 'N', 'r1', '8.8.9.9'), ('a', 'N', 'r2', '8.8.8.8')], 'clean'),
+            ('换 SNI，复测时才冒出来的看它前面的读数', partly,
+             [*late, ('a', 'N', 0, '8.8.9.9'), ('b', 'N', 0, '8.8.7.7'), ('a', 'N', 'r1', '8.8.8.8'), ('b', 'N', 'r1', '8.8.8.8'),
+              ('a', 'N', 'r2', '7.7.7.7'), ('b', 'N', 'r2', '7.7.7.7')], 'clean'),
+            ('换 SNI，复测只问到一次，看它前面的读数', partly,
+             [*late, ('a', 'N', 0, '8.8.7.7'), ('b', 'N', 0, '8.8.7.7'), ('a', 'N', 'r1', '7.7.7.7'), ('b', 'N', 'r1', '7.7.7.7')], 'clean'),
+            ('复测时才走它，可能是名单这时才生效', partly,
+             [('a', 'P', 1, '8.8.7.7'), ('b', 'P', 1, '8.8.8.8'), ('a', 'P', 2, '8.8.9.9'), ('b', 'P', 2, '8.8.7.7'),
+              ('a', 'P', 'r1', '7.7.1.1'), ('a', 'P', 'r2', '7.7.2.2'), ('b', 'P', 'r1', '7.7.2.2'), ('b', 'P', 'r2', '7.7.1.1')], 'split'),
+            ('两次复测紧挨着，后一次才冒出来的看前一次', partly,
+             [('a', 'P', 1, '8.8.7.7'), ('b', 'P', 1, '8.8.7.7'), ('a', 'P', 'r1', '8.8.9.9'), ('a', 'P', 'r2', '7.7.7.7'),
+              ('b', 'P', 'r1', '8.8.8.8'), ('b', 'P', 'r2', '7.7.7.7')], 'clean'),
+            ('触发测试的头一次是在明文查询之前问的', partly,
+             [('a', 'X', 0, '8.8.8.8'), ('a', 'X', 0, '7.7.1.1'), ('a', 'P', 1, '7.7.2.2'), ('a', 'P', 2, '7.7.3.3'),
+              ('a', 'X', 'r1', '7.7.2.2'), ('a', 'X', 'r2', '7.7.3.3')], 'split'),
+        ]
+        for what, neutral, readings, verdict in cases:
+            with self.subTest(what):
+                data, sniff = [*self.calibration(), *self.pool_rows(*neutral)], ''
+                for name, ps, round_, ex, *ip in readings:
+                    kind = ps if ps in 'NX' else 'T'
+                    data.append((kind, 'P' if ps == 'P' else 'E', 'ai', f'{name}.example', round_, *(ip or ['1.1.1.1']), ex,
+                                 'plain' if kind == 'N' else 'cloudflare', '200' if kind == 'N' else '-', '-', '-'))
+                    if ps == 'N' and round_ == 0:
+                        sniff += f'{name}.example\t{ex}\t200\n'
+                self.analyze(rows(*data), [('ai', 'a.example'), ('ai', 'b.example')], env='sniff_base\t8.8.8.8\n', sniff=sniff)
+                data = self.json()
+                self.assertEqual(data['verdict'], verdict)
+                self.assertEqual(any(e['ip'].startswith('7.7.') for e in data['exit_pool']), verdict == 'clean')
+
+    def test_exits_the_neutral_echo_did_not_settle_are_asked_again(self):
+        # 中立回显没见过两次的出口，是池里没问全的还是真的分流，要再问一次才分得清。每个网段问一个
+        # 目标：走它次数最多的那个，一样多时问最后的，那时上游的名单已经生效
+        a = '10.0.0.1 1.2.3.4'
+        data = [*self.calibration(), *self.pool_rows('8.8.8.8', '8.8.9.9', '8.8.8.8', '8.8.9.9', '7.7.7.7'),
+                ('T', 'P', 'ai', 'a.example', 1, '1.1.1.2', '9.9.9.9', 'cloudflare', '-', '-', self.B_PATH, 'ok'),
+                ('T', 'P', 'ai', 'b.example', 1, '1.1.1.3', '9.9.9.9', 'cloudflare', '-', '-', self.B_PATH, 'ok'),
+                ('T', 'P', 'ai', 'c.example', 1, '1.1.1.4', '7.7.7.7', 'cloudflare', '-', '-', a, 'ok'),
+                ('T', 'P', 'ai', 'd.example', 1, '1.1.1.5', '8.8.9.9', 'cloudflare', '-', '-', a, 'ok'),
+                ('T', 'P', 'ai', 'b.example', 2, '1.1.1.3', '9.9.9.9', 'cloudflare', '-', '-', self.B_PATH, 'ok'),
+                ('T', 'P', 'ai', 'e.example', 1, '1.1.1.6', '7.7.7.7', 'cloudflare', '-', '-', a, 'ok')]
+        names = [('ai', f'{c}.example') for c in 'abcde']
+        self.analyze(rows(*data), names)
+        self.run_report(':')
+        queue = lambda: sorted(set((self.work / 'once.tsv').read_text().splitlines()))
+        self.assertEqual(queue(), ['T\tP\tai\tb.example\t1.1.1.3\texit', 'T\tP\tai\te.example\t1.1.1.6\texit'])
+        # 问过的不再问
+        for name, ip, ex, path in (('b.example', '1.1.1.3', '9.9.9.9', self.B_PATH), ('e.example', '1.1.1.6', '8.8.8.8', a)):
+            data += [('T', 'P', 'ai', name, f'r{n}', ip, ex, 'cloudflare', '-', '-', path, 'ok') for n in (1, 2)]
+        self.analyze(rows(*data), names)
+        self.assertEqual([e['ip'] for e in self.json()['exits']], ['8.8.8.8', '9.9.9.9'])
+        self.assertEqual(queue(), [])
 
     def other_exit_rows(self, first, second):
         """两个目标各回显了一个非默认出口的 IP，线路相同。"""
@@ -2190,6 +2369,33 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual({t['class'] for t in data['targets']}, {'none'})
         # 发现在轮换就多问几次：开始 16 次，结束时再问
         self.assertGreaterEqual(len(self.requests('https://1.1.1.1/cdn-cgi/trace')), 17)
+
+    def test_exit_pool_too_large_to_see_whole_is_not_a_split(self):
+        # 16 个出口，连问中立回显问不全：没问到的、只问到一次的，靠各个目标的读数和复测认出来
+        pool = [f'8.8.{n}.7' for n in range(20, 36)]
+        r = random.Random(1)
+        self.state_file('pool', ' '.join(pool[int(r.random() * len(pool))] for _ in range(3000)) + '\n')
+        targets = self.targets(''.join(f'ai t{k}.example\n' for k in range(24)))
+        result = self.run_script('-c', 'none', '-r', 'none', '-f', targets, '-j', '--exit-code')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual((data['verdict'], len(data['exits'])), ('clean', 1))
+        self.assertEqual({e['ip'] for e in data['exit_pool']}, set(pool))
+        self.assertEqual({t['class'] for t in data['targets']}, {'none'})
+        self.assertEqual(data['sni_test']['changed'], 0)
+
+    def test_split_next_to_an_exit_pool_is_found(self):
+        # 默认出口在三个 IP 之间换，a.example 固定走 9.9.9.9
+        self.state_file('pool', '8.8.8.8 8.8.9.9 8.8.10.10\n')
+        self.state_file('sysdns', 'a.example 2.2.2.2\n')
+        self.state_file('exit_for', '2.2.2.2 9.9.9.9\n')
+        result = self.run_script('-c', 'none', '-r', 'none', '-n', '2', '-f', self.targets(), '-j', '--exit-code')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual((data['verdict'], [e['ip'] for e in data['exits']]), ('split', ['8.8.8.8', '9.9.9.9']))
+        self.assertEqual(sorted(e['ip'] for e in data['exit_pool']), ['8.8.10.10', '8.8.8.8', '8.8.9.9'])
+        self.assertEqual({t['name']: t['system_dns']['exit'] for t in data['targets']},
+                         {'a.example': '9.9.9.9', 'b.example': '8.8.8.8'})
 
     def test_stable_exit_is_asked_only_a_few_times(self):
         self.state_file('exit_for', 'default 8.8.8.8\n')

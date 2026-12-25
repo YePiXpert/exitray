@@ -2070,6 +2070,89 @@ function hops(p, f, l, a, na, i, s) {
   return s
 }
 
+# 出口在轮换时，找出池里有哪些网段，写进 INPOOL。连问中立回显的次数有限，池子一大就问不全，剩下的
+# 要靠别的读数认：同一个目标、同一个 IP 再问一次（系统 DNS 的几轮、复测），看它去了哪里，加起来是正分
+# 的就在池里
+#   去了池里别的出口    它也在轮换，+3
+#   还是它自己          像是稳定的分流出口，-2
+#   去了池外的别的出口  可能是另一个池，-3。但池子刚认出一小半时，池里的出口自己也常常去“池外”，所以按
+#                       已知在池里的出口再问一次还在池里的比例（stay）打折
+# 起步的分数看中立回显：
+#   见过两次    一定在池里，不用算
+#   见过一次    多半在，但也可能是别的目标的分流出口碰巧冒出来一次，+5，要有 3 次稳定的读数才推得翻
+#   没见过      问到的多半是只见过一次的出口，池子大得问不过来，这时去了池外也说明不了什么，不扣分，+3；
+#               四次里有一次是这样，池子还有些没问到，没有反证的 +1；其余的 0
+# 并进来一个，别的出口就可能跟着有了证据，所以要反复看，直到没有新的为止。
+# 上游按明文 DNS 写名单时，名单可能晚一点才生效，也可能很快就过期。所以“先走默认、后走它”说明不了它在
+# 轮换；“先走它、复测时走默认”要打折（back）：池子问得越全，越可能是名单过期了
+function find_pool(i, k, m, q, g, h, a, w, pr, new, grew, nread, nonce, few, back, stay, inn, out, v) {
+  # 基线也是问这个回显得到的
+  SNET[net24(BASE)] = 1; INPOOL[net24(BASE)] = 1; nread = 1; nonce = 0
+  for (i = 1; i <= n; i++) if (KD[i] == "S" && EX[i] != "-") { SNET[net24(EX[i])]++; nread++ }
+  for (g in SNET) { if (SNET[g] >= 2) INPOOL[g] = 1; else nonce++ }
+  few = (nonce * 4 >= nread * 3) ? 3 : (nonce * 4 >= nread ? 1 : 0)
+  back = nonce * 4 / nread; if (back > 1) back = 1
+
+  # AGAIN[g, h]：走过 g 的目标再问一次，去了 h，有几次。NWENT[h] 是有几组读数见过 h
+  for (i = 1; i <= n; i++) {
+    if (KD[i] == "S" || EX[i] == "-") continue
+    h = net24(EX[i])
+    # 加密 DNS 那一轮问过同一个 IP，系统 DNS 这一轮就是再问一次
+    if (KD[i] == "T" && PS[i] == "P" && RD[i] !~ /^r/) {
+      m = split(WENT["T", "E", NM[i], IP[i]], a, " ")
+      for (k = 1; k <= m; k++) AGAIN[a[k], h]++
+    }
+    q = KD[i] SUBSEP PS[i] SUBSEP NM[i] SUBSEP IP[i]
+    w = (RD[i] ~ /^r/ && KD[i] ~ /^[TX]$/ && (h in INPOOL)) ? back : 1
+    m = split(WENT[q], a, " "); new = 1
+    for (k = 1; k <= m; k++) { AGAIN[a[k], h] += w; if (a[k] == h) new = 0 }
+    if (RD[i] == "r1") R1[q] = h
+    if (!new) continue
+    # 复测时才冒出来的出口，后面没有读数了，反过来看它前面的。校准、换 SNI 问中立回显，这些和 DNS 名单
+    # 无关，前面的都算；别的只算紧挨着的上一次复测，中间名单多半没变
+    if (RD[i] ~ /^r/) for (k = 1; k <= m; k++) if (KD[i] ~ /^[CN]$/ || a[k] == R1[q]) AGAIN[h, a[k]]++
+    WENT[q] = WENT[q] " " h; NWENT[h]++
+  }
+  # 只有中立回显见过它，没有别的目标走它，谈不上分流
+  for (g in SNET) if (!(g in NWENT)) INPOOL[g] = 1
+  do {
+    grew = 0; inn = 1; out = 1; split("", NPOOL); split("", NSELF); split("", NELSE)
+    for (pr in AGAIN) {
+      split(pr, a, SUBSEP)
+      if (a[1] in INPOOL) { if (a[2] in INPOOL) inn += AGAIN[pr]; else out += AGAIN[pr] }
+      else if (a[2] in INPOOL) NPOOL[a[1]] += AGAIN[pr]
+      else if (a[1] == a[2]) NSELF[a[1]] += AGAIN[pr]
+      # 只在这一组读数里见过的网段，说明不了那边有另一个池
+      else if (few < 3 && NWENT[a[2]] > 1) NELSE[a[1]] += AGAIN[pr]
+    }
+    stay = inn / (inn + out)
+    for (g in NWENT) {
+      if (g in INPOOL) continue
+      v = 3 * NPOOL[g] - 2 * NSELF[g] - 3 * stay * NELSE[g]
+      if (g in SNET) v += 5
+      else if (few == 3 || NELSE[g] + 0 == 0) v += few
+      if (v > 0) { INPOOL[g] = 1; grew = 1 }
+    }
+  } while (grew)
+
+  # 中立回显没见过两次的网段，各挑一个读数去复测，不管现在算不算在池里：真的分流出口和池里没问到的
+  # 出口，要再问一次才分得清。挑同一个目标走它次数最多的那个，一样多时挑最后的，那时上游的名单已经生效
+  for (i = 1; i <= n; i++) if (RD[i] ~ /^r/) RTQ[KD[i], PS[i], NM[i], IP[i]] = 1
+  for (i = 1; i <= n; i++) {
+    if (KD[i] == "S" || EX[i] == "-" || RD[i] ~ /^r/) continue
+    g = net24(EX[i]); q = KD[i] SUBSEP PS[i] SUBSEP NM[i] SUBSEP IP[i]
+    if (SNET[g] >= 2) continue
+    if (q in RTQ) PICKN[g] = 99999
+    else if (++PICKN[g, q] >= PICKN[g] + 0) { PICKN[g] = PICKN[g, q]; PICKI[g] = i }
+  }
+  for (g in PICKI) {
+    if (PICKN[g] == 99999) continue
+    i = PICKI[g]
+    print KD[i], PS[i], CT[i], NM[i], IP[i], "exit" > (OUT "/once.tsv")
+    QX[KD[i], PS[i], NM[i], IP[i]] = 1
+  }
+}
+
 # 汇总一个目标在某种解析方式下的结果，写入 S_*
 function summarize(key, p, j, e, c, best, top) {
   S_L = "-"; S_X = "-"; S_E = "-"; S_M = "-"; S_A = 0; S_T = TOT[key, p] + 0; S_O = "-"
@@ -2177,21 +2260,18 @@ END {
 
   # 出口池：同一个中立回显连问几次（S 行），目标没变而出口不止一个，就是出口在轮换。这些出口
   # 合成一个来看，后面的判断都当它们是同一个出口；和它们同一个 /24 的出口多半也在池里。
-  # 一个出口至少出现两次才算在轮换：只冒出来一次的可能是偶发的读数，那个出口也许正是
-  # 别的目标的分流出口，不能因此并进默认出口
-  nstab = 0
-  for (i = 1; i <= n; i++) if (KD[i] == "S" && EX[i] != "-") STAB[EX[i]]++
+  # 有两个出口各出现过两次，或者一共出现过三个，才算在轮换：只多冒出来一个、又只有一次，可能是偶发的
+  # 读数，那个出口也许正是别的目标的分流出口，不能因此并进默认出口
+  nstab = 0; ndist = 0
+  for (i = 1; i <= n; i++) if (KD[i] == "S" && EX[i] != "-") { if (++STAB[EX[i]] == 1) ndist++ }
   for (e in STAB) if (STAB[e] >= 2) nstab++
-  if (nstab >= 2) {
-    for (e in STAB) if (STAB[e] >= 2) POOL[e] = 1
-    for (e in known) {
-      if (e in POOL) continue
-      for (pm in STAB) if (STAB[pm] >= 2 && net24(e) == net24(pm)) POOL[e] = 1
-    }
+  if (nstab >= 2 || ndist >= 3) {
+    find_pool()
+    for (e in known) if (net24(e) in INPOOL) POOL[e] = 1
     for (i = 1; i <= n; i++) if (EX[i] in POOL) PCNT[EX[i]]++
     canon = ""
     if (BASE in POOL) canon = BASE
-    else for (e in POOL) if (canon == "" || PCNT[e] > PCNT[canon]) canon = e
+    else for (e in POOL) if (canon == "" || PCNT[e] > PCNT[canon] || (PCNT[e] == PCNT[canon] && e < canon)) canon = e
     f = OUT "/pool.tsv"
     for (e in POOL) print e, PCNT[e] + 0, STAB[e] + 0, (e == canon ? 1 : 0) > f
     for (i = 1; i <= n; i++) if (EX[i] in POOL) EX[i] = canon
@@ -2322,8 +2402,9 @@ END {
 
   # SNI 嗅探的读数（N 行）：把目标域名放进 SNI 发给中立回显，出口和平时不一样，就是路径上
   # 有设备按 TLS 域名分流；有应答却不是回显，是连接被转去了别的服务器
+  # 出口在轮换时，嗅探的基线也只是池里的一个，而且可能别处都没见过它
   sb = SNIBASE
-  if (sb in POOL) sb = canon
+  if (canon != "" && sb != "" && ((sb in POOL) || !(sb in known))) sb = canon
   f = OUT "/sni.tsv"
   for (i = 1; i <= n; i++) {
     if (KD[i] != "N" || RD[i] ~ /^r/) continue
@@ -3034,7 +3115,7 @@ END {
     else head = "没发现第二个出口，但 " nopen "/" nt " 个目标证据不足，不能排除分流"
   } else {
     kind = "ok"; label = "无分流"
-    head = V4 "未发现分流，能确认的目标都从 " maskall(XI[1]) " 出去"
+    head = V4 "未发现分流，能确认的目标都从" (np > 1 ? "同一个出口池" : " " maskall(XI[1]) " ") "出去"
   }
   print "  " pill(kind, label) " " B head R
   print ""
