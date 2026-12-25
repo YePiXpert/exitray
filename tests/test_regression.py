@@ -1946,6 +1946,54 @@ class AnalyzeTests(unittest.TestCase):
             run_reask""")
         self.assertEqual(log.splitlines(), ['sleep 5', 'P ai missed.example 3', 'sleep 5', 'P ai missed.example 4'])
 
+    def test_a_name_is_blocked_when_only_encrypted_dns_finds_it(self):
+        # 系统 DNS 一直不给地址，加密 DNS 给得出来，就是被屏蔽，和那个 IP 走哪个出口、连不连得上无关。
+        # 但出口只有回显和推断才算测到了，否则不能说“出口没有分流”
+        path = '10.0.0.1 1.2.3.4'
+        ok = [(f'ok{k}.example', self.ECHO, self.ECHO, self.ECHO) for k in range(6)]
+        for known, letter, encrypted in ((True, 'A', self.ECHO),
+                                         (True, 'A', ('4.4.4.4', '-', '-', '200', '-', path, 'ok')),
+                                         (False, 'A', ('4.4.4.4', '-', '-', '200', '-', '10.0.0.1 10.80.0.1 5.5.5.5', 'ok')),
+                                         (False, '?', ('4.4.4.4', '-', '-', '200', '-', '-', 'ok')),
+                                         (False, '?', ('4.4.4.4', '-', '-', '000', '-', path, 'dead'))):
+            for system in (self.MISS, self.ZERO):
+                with self.subTest(encrypted=encrypted, system=system[2]):
+                    data, names = self.lookups(*ok, ('bad.example', encrypted, system, system, system, system))
+                    if encrypted[-1] == 'dead':
+                        data += rows(*self.retests(('T', 'E', 'ai', 'bad.example', 1, *encrypted), None, None))
+                    self.analyze(data, names)
+                    self.assert_verdict('dns_tampered')
+                    data = self.json()
+                    bad = data['targets'][-1]
+                    self.assertEqual((bad['class'], bad['system_dns']['evidence'], bad['encrypted_dns']['exit_id']), ('dnsblock', 'dnsblock', letter))
+                    self.assertEqual((data['coverage']['dns_blocked'], data['coverage']['unreachable'], data['coverage']['unknown']), (1, 0, 0))
+                    text = self.text()
+                    self.check_layout(text.splitlines())
+                    self.assertIn('│ ✓ 无分流       │' if known else '│ ? 未见分流     │', text)
+                    self.assertNotIn('解析失败或连不上', text)
+                    for report in (text, self.summary(), self.markdown()):
+                        self.assertIn(('出口没有分流' if known else '没发现第二个出口') + '，但 DNS 被动了手脚', report)
+                        self.assertIn('1 个目标被 DNS 屏蔽', report)
+
+    def test_blocked_name_that_was_not_measured_is_counted_on_the_exit_tile(self):
+        self.analyze(*self.lookups(*((f'ok{k}.example', self.ECHO, self.ECHO) for k in range(6)),
+                                   *((f'bad{k}.example', ('4.4.4.4', '-', '-', '200', '-', '-', 'ok'), self.MISS) for k in range(2))))
+        self.assertRegex(self.text(), r'│ \? 未见分流 +│ │ ✗ 屏蔽 2 个 .*\n.*\n +│ 2 个没测到 +│')
+
+    def test_names_without_a_usable_address_anywhere_are_not_blocked(self):
+        # 加密 DNS 给的也是 0.0.0.0、内网地址，或者什么都没给：域名自己就是这样，不是系统 DNS 不给
+        ok = [(f'ok{k}.example', self.ECHO, self.ECHO) for k in range(6)]
+        lan = ('192.168.1.10', '-', 'dnsblock', '-', '-', '-')
+        for encrypted, system in ((self.ZERO, self.ZERO), (lan, lan), (self.ZERO, self.MISS), (self.BENCH, self.MISS),
+                                  (self.MISS, self.MISS), (None, self.MISS)):
+            with self.subTest(encrypted=encrypted, system=system):
+                self.analyze(*self.lookups(*ok, ('bad.example', encrypted, system, system)))
+                self.assert_verdict('clean')
+                data = self.json()
+                self.assertEqual((data['targets'][-1]['class'], data['coverage']['dns_blocked'], data['coverage']['unreachable']), ('unknown', 0, 1))
+                self.assertIn('1 个目标解析失败或连不上，不影响结论', self.text())
+                self.assertNotIn('屏蔽', self.markdown())
+
     def test_broken_system_resolver_is_seen_through_an_unreliable_encrypted_dns(self):
         # 系统 DNS 一个域名都查不到。加密 DNS 只查到其中几个，或者查到了却看不出走哪个出口，都不能说成
         # “剩下的那几个被 DNS 屏蔽”
@@ -2625,8 +2673,11 @@ class IntegrationTests(unittest.TestCase):
         self.skip_waits()
         self.state_file('exit_for', 'default 8.8.8.8\n')
         self.state_file('sysdns', 'a.example fail\nb.example 5.5.5.5\n')
-        for args, asked in ((('-n', '1'), r'^\?w\?w\?$'), (('-n', '2'), r'^\?w?\?w\?w\?$')):
+        # 最后一组，加密 DNS 查到的 IP 不回显、也没有路由可看，看不出走哪个出口：照样是被屏蔽
+        for args, silent, asked in ((('-n', '1'), '', r'^\?w\?w\?$'), (('-n', '2'), '', r'^\?w?\?w\?w\?$'),
+                                    (('-n', '1', '--no-route'), '8.8.4.4\n', r'^\?w\?w\?$')):
             with self.subTest(args=args):
+                self.state_file('silent', silent)
                 self.dnslog.unlink(missing_ok=True)
                 result = self.run_script(*self.common(), '--no-sniff', *args, '-j', '--exit-code')
                 self.assertEqual(result.returncode, 2, result.stderr)
