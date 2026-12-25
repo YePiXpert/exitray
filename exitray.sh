@@ -2582,8 +2582,11 @@ END {
     pl = S_L; px = S_X; pe = S_E; pm = S_M; pa = S_A; pt = S_T; po = S_O
     summarize(key, "E")
     el = S_L; ex = S_X; ee = S_E; em = S_M
-    # 系统 DNS 解析成不可用的地址，或查不到而 DoH 查得到，都算 DNS 屏蔽
-    if (pe == "dnsblock" || (pe == "dns" && ex != "-")) { cls = "dnsblock"; pl = "X"; pe = "dnsblock" }
+    # 加密 DNS 给的也不是能用的地址：域名自己就指向 0.0.0.0 或内网，不是谁在屏蔽，和两边都查不到一样
+    if ((ee == "dnsblock" || ee == "fakeip") && (pe == "dnsblock" || pe == "dns")) { pe = "dns"; ee = "dns" }
+    # 系统 DNS 解析成不可用的地址，或查不到而 DoH 查得到，都算 DNS 屏蔽。查得到就行：那个 IP 看不出走哪个出口，
+    # 或者连不上，系统 DNS 不给地址这件事都是一样的
+    if (pe == "dnsblock" || (pe == "dns" && el != "-" && ee != "dns")) { cls = "dnsblock"; pl = "X"; pe = "dnsblock" }
     else if (pe == "fakeip") cls = "fakeip"
     else if (key in BYIP) cls = "byip"
     else if (px == "-") cls = "unknown"
@@ -3139,6 +3142,7 @@ FILENAME == F_DETAIL { ndt++; DL[ndt] = $0; next }
 END {
   V = ENVV["verdict"]
   nblock = ENVV["n_dnsblock"] + 0; nfake = ENVV["n_fakeip"] + 0; nweak = ENVV["n_weak"] + 0
+  nblockopen = ENVV["n_dnsblock_open"] + 0
   nunk = ENVV["n_unknown"] + 0; ndead = ENVV["n_unreachable"] + 0
   nopen = nunk + nweak + nfake
   hijack = (ENVV["dns_hijack"] == 1)
@@ -3189,9 +3193,9 @@ END {
   print ""
 
   # ---------- 结论。判断在 judge 里做，这里只管怎么说 ----------
-  # 只找到一个出口时，有目标证据不足、DNS 用不了，或有网段的路由改了道，都不能说“出口没有分流”：没测到的、
-  # 改了道的流量可能从没发现的出口出去
-  unsure = (nopen + ndivnet > 0 || nodata || down)
+  # 只找到一个出口时，有目标证据不足（包括被屏蔽的）、DNS 用不了，或有网段的路由改了道，都不能说“出口没有分流”：
+  # 没测到的、改了道的流量可能从没发现的出口出去
+  unsure = (nopen + nblockopen + ndivnet > 0 || nodata || down)
   nosplit = unsure ? "没发现第二个出口" : V4 "出口没有分流"
   if (V == "split") {
     kind = "bad"; label = "有分流"
@@ -3232,6 +3236,7 @@ END {
     else if (nopen > 0) T3[1] = nopen " 个待确认"
     else if (nodata) T3[1] = "目标都没测成"
     else if (down) T3[1] = "系统 DNS 没测"
+    else if (nblockopen > 0) T3[1] = nblockopen " 个没测到"
     else T3[1] = ndivnet " 个网段改道"
     T3[1] = DIM T3[1] R
   }
@@ -3798,7 +3803,7 @@ END {
   v6note = (("ipv6" in ENVV) && ENVV["ipv6"] != "-") ? "本机还有 IPv6 出口，这次没测；支持 IPv6 的网站一般优先走 IPv6" : ""
   V4 = (v6note != "") ? "IPv4 " : ""
   # 有目标证据不足、DNS 用不了，或有目标的路由改了道，不能说“出口没有分流”（和文字报告的抬头一样）
-  nosplit = (nopen + ndiv > 0 || nodata || down) ? "没发现第二个出口" : V4 "出口没有分流"
+  nosplit = (nopen + ENVV["n_dnsblock_open"] + ndiv > 0 || nodata || down) ? "没发现第二个出口" : V4 "出口没有分流"
   nother = 0; norg = 0
   for (j = 1; j <= nx; j++) if (XORG[j] == "-") norg++
   if (XORG[1] != "-")
@@ -4060,13 +4065,14 @@ judge() {
         # 系统 DNS 答得上来、加密 DNS 却查不到的域名。两边都查不到的多半是域名失效，不算在加密 DNS 头上
         else if ($5 != "dns") encfail++
       }
-      # 系统 DNS 给的地址不能用，或者查不到而加密 DNS 查得到，是系统 DNS 的问题；两边都查不到（或者加密 DNS
-      # 没测）的分不清是谁的问题，单独数。noaddr 是哪边都没给出能用的地址
-      if ($5 == "dnsblock" || ($5 == "dns" && got)) sysfail++
-      if ($5 == "dns" && !got) nodns++
+      # 系统 DNS 给的地址不能用，或者查不到而加密 DNS 查得到，是系统 DNS 的问题，analyze 都记成 dnsblock；两边都
+      # 查不到（或者加密 DNS 没测）的分不清是谁的问题，单独数。noaddr 是哪边都没给出能用的地址
+      if ($5 == "dnsblock") sysfail++
+      if ($5 == "dns") nodns++
       if (($5 == "dns" || $5 == "dnsblock") && !got) noaddr++
     }
-    $14 == "dnsblock" { block++; next }
+    # 被屏蔽的目标，出口只能看加密 DNS 那边。那边也没有确凿证据的单独数：它可能从没发现的出口出去
+    $14 == "dnsblock" { block++; if ($12 != "direct" && $12 != "inferred") blockopen++; next }
     $14 == "fakeip" { fake++; next }
     # 解析失败、全部 IP 都连不上的目标没有流量可分，单独计数，不影响结论：清单里总会有失效的域名，
     # 从一个地方也分不清是目标挂了还是被拦了
@@ -4101,6 +4107,7 @@ judge() {
       printf "n_diverted\t%d\nn_tls\t%d\nsysdns_down\t%d\n", diverted, tls, down
       printf "n_encdns_failed\t%d\nencdns_down\t%d\n", encfail, encdown
       printf "n_sysdns_failed\t%d\nn_noaddr\t%d\nn_names\t%d\nalldns_down\t%d\n", sysfail + nodns, noaddr, names, alldown
+      printf "n_dnsblock_open\t%d\n", blockopen
     }' "$WORK/env.tsv" "$WORK/exits.tsv" "$WORK/targets.tsv" > "$WORK/verdict.tsv" || die "分析结果时出错"
   # 默认出口是出口池时，池里有几个 IP
   printf 'pool\t%s\n' "$(ui_lines "$WORK/pool.tsv")" >> "$WORK/verdict.tsv"
