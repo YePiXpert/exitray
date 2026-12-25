@@ -394,9 +394,15 @@ warn() {
   printf 'exitray: %s\n' "$*" >&2
 }
 
-# 代理地址可能带账号密码，写进报告前要去掉
+# 代理地址可能带账号密码，写进报告前要去掉。不带协议的写法（账号:密码@主机:端口）curl 也认，密码里
+# 还可能有 @ 和 /，所以不靠 :// 定位：除了开头的协议，最后一个 @ 之前的都不要
 proxy_label() {
-  printf '%s' "${PROXY/:\/\/*@/://}"
+  local scheme='' rest=$PROXY
+  if [[ $rest =~ ^[A-Za-z][A-Za-z0-9+.-]*:// ]]; then
+    scheme=${BASH_REMATCH[0]}
+    rest=${rest#"$scheme"}
+  fi
+  printf '%s%s' "$scheme" "${rest##*@}"
 }
 
 is_category() {

@@ -102,8 +102,16 @@ class HelperTests(unittest.TestCase):
         for proxy, want in [('socks5h://user:secret@127.0.0.1:1080', 'socks5h://127.0.0.1:1080'),
                             ('http://u:p%40ss@host:8080', 'http://host:8080'),
                             ('socks5h://127.0.0.1:1080', 'socks5h://127.0.0.1:1080'),
+                            # curl 也认不带协议的写法，密码里也可能有 @、/ 甚至 ://
+                            ('user:secret@127.0.0.1:1080', '127.0.0.1:1080'),
+                            ('socks5h:secret@127.0.0.1:1080', '127.0.0.1:1080'),
+                            ('//user:secret@127.0.0.1:1080', '127.0.0.1:1080'),
+                            ('user:sec://ret@127.0.0.1:1080', '127.0.0.1:1080'),
+                            ('http://user:sec@re/t@host:8080', 'http://host:8080'),
+                            ('user@host:8080', 'host:8080'),
+                            ('127.0.0.1:1080', '127.0.0.1:1080'),
                             ('', '')]:
-            self.assertEqual(shell(f"PROXY='{proxy}'; proxy_label").stdout, want)
+            self.assertEqual(shell(f"PROXY='{proxy}'; proxy_label").stdout, want, proxy)
 
     def test_low_resource_respects_explicit_parallel(self):
         out = shell('nproc() { echo 1; }; low_resource; echo $PARALLEL').stdout.strip()
@@ -2178,12 +2186,22 @@ class IntegrationTests(unittest.TestCase):
 
     def test_proxy_credentials_do_not_leak(self):
         self.state_file('exit_for', 'default 8.8.8.8\n')
-        result = self.run_script(*self.common(), '-x', 'socks5h://user:secret@127.0.0.1:1080')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        for scheme in ('socks5h://', ''):
+            proxy = scheme + 'user:secret@127.0.0.1:1080'
+            result = self.run_script(*self.common(), '-x', proxy)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('secret', result.stdout + result.stderr)
+            self.assertIn(scheme + '127.0.0.1:1080', result.stdout)
+            result = self.run_script(*self.common(), '-j', '-x', proxy)
+            self.assertNotIn('secret', result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)['proxy'], scheme + '127.0.0.1:1080')
+        # 拿不到出口时的报错里也有代理地址
+        self.state_file('dead', '1.1.1.1\n')
+        self.state_file('exit_for', 'default -\n')
+        result = self.run_script(*self.common(), '-x', 'user:secret@127.0.0.1:1080')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('127.0.0.1:1080', result.stderr)
         self.assertNotIn('secret', result.stdout + result.stderr)
-        self.assertIn('socks5h://127.0.0.1:1080', result.stdout)
-        result = self.run_script(*self.common(), '-j', '-x', 'socks5h://user:secret@127.0.0.1:1080')
-        self.assertEqual(json.loads(result.stdout)['proxy'], 'socks5h://127.0.0.1:1080')
 
     def test_target_file_with_bom_crlf_and_comments(self):
         self.state_file('exit_for', 'default 8.8.8.8\n')
