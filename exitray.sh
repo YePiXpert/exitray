@@ -1550,6 +1550,48 @@ run_pass() {
   done
 }
 
+# 系统 DNS 每一轮都没查到、加密 DNS 却查得到的域名，每行“分类 域名”。绝大多数域名都这样时是解析器本身用不了
+# （和 judge 里的 down 是同一个比例），一个个再问只是白等，这时什么都不输出
+missed_names() {
+  awk -F'\t' -v F_ROWS="$WORK/rows.tsv" '
+    FILENAME == F_ROWS {
+      k = $3 " " $4
+      if ($1 == "T" && $2 == "P") { if ($8 == "dns") miss[k] = 1; else got[k] = 1 }
+      else if ($1 == "T" && $8 != "dns" && $8 != "dnsblock" && $8 != "fakeip") enc[k] = 1
+      next
+    }
+    $0 in got { if ($0 !~ / [0-9.]+$/) ok++; next }
+    ($0 in miss) && ($0 in enc) { name[++n] = $0 }
+    END {
+      if (n >= 5 && n * 5 >= (n + ok) * 4) exit
+      for (i = 1; i <= n; i++) print name[i]
+    }' "$WORK/rows.tsv" "$WORK/targets.txt"
+}
+
+# 查不到不一定是被屏蔽：解析器正忙，或者上游一时没应答，也是查不到。这些域名隔几秒再问两轮，问到了就和普通的
+# 一轮一样接着测；一次都没问到，analyze 才算它被屏蔽
+run_reask() {
+  local r count left group name
+  missed_names > "$WORK/missed.txt"
+  count=$(ui_lines "$WORK/missed.txt")
+  (( count > 0 )) || return 0
+  step_begin "再问没查到的域名" "$(( count * 2 ))" "$PROGRESS"
+  for r in 1 2; do
+    # 没查到的结果，解析器自己也会缓存几秒（systemd-resolved 是 10 秒）。紧接着问，问到的还是上一次的
+    sleep 5 &
+    wait_all
+    while read -r group name; do
+      STEP_DETAIL=$name
+      spawn probe_target P "$group" "$name" "$(( ROUNDS + r ))"
+    done < "$WORK/missed.txt"
+    STEP_DETAIL=''
+    wait_all
+  done
+  missed_names > "$WORK/missed.txt"
+  left=$(ui_lines "$WORK/missed.txt")
+  step_end "$count 个，$(( count - left )) 个又查到了"
+}
+
 # 用外地节点 IP 做对照：查询前后的真实出口。这些 IP 本机没解析过，不受之前的结果影响。
 # 测不了的记下卡在哪一步：nofar 拿不到外地节点的 IP，noecho 那个 IP 不回显，
 # mismatch 明文应答里没有那个 IP（53 端口被劫持时，应答是劫持方按自己的位置给的）
@@ -4326,8 +4368,9 @@ main() {
     run_trigger
   fi
   run_pass P "$ROUNDS" "系统 DNS"
-  # 嗅探放在复测前面：换了 SNI 才出现、又只出现一次的出口，也要复测过才算数
+  # 嗅探和再问都放在复测前面：换了 SNI 或者再问才出现、又只出现一次的出口，也要复测过才算数
   run_sniff
+  run_reask
   run_retest
   step_begin "收集环境信息"
   # 查询来源和 IPv6 这两项多半是在等超时，放到后台，和下面的稳定性检查同时做
