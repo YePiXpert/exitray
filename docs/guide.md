@@ -205,6 +205,7 @@ DNS 异常和 IP 拦截的结论里，只有能测的目标都有确凿证据、
 - **53 端口劫持**：向保留地址 `192.0.2.53` 发一个 DNS 查询。这个地址没有 DNS 服务，能收到应答，就说明查询在半路被拦下了。这时换公共 DNS 也没用，要绕开只能用 DoH/DoT。
 - **DNS 屏蔽**：系统 DNS 把域名解析成 0.0.0.0、内网地址，或者干脆查不到，加密 DNS 却能拿到真实地址。
 - **系统 DNS 用不了**：系统 DNS 对八成以上的域名都不给地址，是解析器本身坏了，不算有选择的屏蔽，结论按证据不足处理。
+- **加密 DNS 不通**：系统 DNS 能解析的域名，Google 和 Cloudflare 的 DoH 对八成以上都查不到地址，多半是 DoH 被拦了。每个目标在系统 DNS 下走哪个出口照样测得出来，`verdict` 不变；但没有对照，DNS 屏蔽可能漏掉，也看不出分流是不是 DNS 触发的。
 - **fake-ip**：系统 DNS 返回 198.18.x.x，是 Clash、sing-box 这类透明代理接管了解析。这不是屏蔽，但系统 DNS 这一轮测不到真实出口，算证据不足。要测线路本身先关掉它，要测它的分流用 `-x` 指向它的本地端口。
 - **触发测试**：每个分类抽 3 个域名，用 ECS 拿到本机没解析过的外地节点 IP，比较明文查询前后的真实出口。出口变了，就是上游在按 DNS 应答写名单。测不了的会写明原因：53 端口被劫持时，明文应答是劫持方按自己的位置给的，里面没有那个外地 IP，这一项就测不了。
 
@@ -445,7 +446,7 @@ JSON 里 `split` 只表示有没有发现第二个出口，没发现不等于没
 - 每个目标的 `ips` 是逐 IP 的结果：`exit_ids` 是走的出口，只算回显和推断，弱推断不算；`state` 是 `ok`、`flaky`（时通时断）、`tls`（握手不成）、`dead`，没试过是 `null`；`connected` 和 `attempts` 是连上次数和尝试次数；`reachable` 只有 `dead` 时是 `false`；`diverted` 是改道的位置和那一跳的地址，没改道是 `null`；`route_exit_id` 是连不上的 IP 的路由指向的非默认出口，没有是 `null`。
 - 目标的 `reach` 汇总成 `ok`、`partial`、`dead`，`split_by_ip` 表示几个 IP 走了不同出口，`dns_flip` 表示同一个 IP 在明文查询之后换了出口，`sni_exit_id` 是换了 SNI 之后走的出口（没变或没抽到是 `null`）。`sni_test` 里的 `changed` 和 `moved` 是出口变了、连接被转去别处的域名数。
 - `exit_pool` 是默认出口为出口池时池里的 IP，它们在 `exits` 里合成了一个。非默认出口是地址池时，池里的 IP 在那个出口自己的 `pool` 里。`unstable_exits` 是只出现过一次、复测时没有再出现的出口，不算进 `exits`，也不影响 `verdict`。
-- `intercepted` 表示有透明代理改写连接，`system_dns_down` 表示系统 DNS 基本用不了。
+- `intercepted` 表示有透明代理改写连接，`system_dns_down` 表示系统 DNS 基本用不了，`encrypted_dns_down` 表示加密 DNS 基本用不了。
 - `ipv6` 是本机的 IPv6 出口，没有、或者经代理没有测时是 `null`。有值时要留意：`split`、`verdict` 和退出码只说明 IPv4 的情况。
 - `dns_trigger_test` 里测不了的条目，`untestable` 写明卡在哪一步：`mismatch` 明文应答里没有外地节点的 IP，`noecho` 拿不到回显，`nofar` 查不到外地节点的 IP。
 

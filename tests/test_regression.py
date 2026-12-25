@@ -1490,6 +1490,64 @@ class AnalyzeTests(unittest.TestCase):
                      [names[0]] + [('ai', f'ok{k}.example') for k in range(6)])
         self.assert_verdict('dns_tampered')
 
+    def encrypted_dns_data(self, failed, total=5, dead=0):
+        """total 个域名系统 DNS 都正常，其中 failed 个加密 DNS 查不到；另有 dead 个两边都查不到。"""
+        names = [('ai', f'a{k}.example') for k in range(total)] + [('ai', f'dead{k}.example') for k in range(dead)]
+        rs = [*self.calibration()]
+        for k, (_, name) in enumerate(names):
+            miss = ('ai', name, 1, '-', '-', 'dns', '-', '-', '-')
+            echo = ('ai', name, 1, f'1.1.{k}.2', '8.8.8.8', 'cloudflare', '-', '-', '10.0.0.1 1.2.3.4', 'ok')
+            rs.append(('T', 'E', *(miss if k < failed or k >= total else echo)))
+            rs.append(('T', 'P', *(miss if k >= total else echo)))
+        return rows(*rs), names
+
+    def test_encrypted_dns_that_answers_nothing_is_reported(self):
+        # 两家 DoH 都被拦：加密 DNS 那一轮全都查不到。系统 DNS 那一轮照常，有没有分流照样有结论，
+        # 但不能再说“都能解析”“DNS 正常”
+        self.analyze(*self.encrypted_dns_data(5), env='dns_hijack\t0\n')
+        self.assert_verdict('clean')
+        data = self.json()
+        self.assertEqual((data['system_dns_down'], data['encrypted_dns_down']), (False, True))
+        text = self.text()
+        self.check_layout(text.splitlines())
+        self.assertIn('│ ! 加密 DNS 不通│', text)
+        self.assertNotIn('都能解析', text)
+        self.assertRegex(text, r'DNS 屏蔽 +\? 没有加密 DNS 的应答可以对照')
+        # 原因说一次就够，不用把每个目标都列成要留意的
+        self.assertIn('没有需要留意的目标', text)
+        for report in (text, self.run_report('BRIEF=1 report_text'), self.run_report('REPORT_SHARE=1 report_text')):
+            self.assertIn('  ! 加密 DNS  5 个域名都查不到地址', report)
+        for report in (self.summary(), self.markdown()):
+            self.assertIn('加密 DNS 对 5 个域名都查不到地址', report)
+
+    def test_a_few_names_missing_from_encrypted_dns(self):
+        # 只有个别域名查不到：加密 DNS 是通的，只说清楚有几个没法对照
+        self.analyze(*self.encrypted_dns_data(1), env='dns_hijack\t0\n')
+        self.assert_verdict('clean')
+        self.assertIs(self.json()['encrypted_dns_down'], False)
+        text = self.text()
+        self.assertNotIn('加密 DNS 不通', text)
+        self.assertNotIn('都能解析', text)
+        self.assertRegex(text, r'DNS 屏蔽 +✓ 没发现；1 个域名加密 DNS 查不到，没有对照')
+        self.assertNotIn('加密 DNS 对', self.summary())
+
+    def test_dead_names_are_not_blamed_on_encrypted_dns(self):
+        # 两边都查不到的是失效的域名，不是加密 DNS 的问题，哪怕清单里大半都是
+        self.analyze(*self.encrypted_dns_data(0, total=1, dead=8), env='dns_hijack\t0\n')
+        self.assert_verdict('clean')
+        self.assertIs(self.json()['encrypted_dns_down'], False)
+        self.assertNotIn('加密 DNS 不通', self.text())
+
+    def test_more_urgent_dns_findings_keep_the_tile(self):
+        # 卡片只有一行：53 端口被劫持、系统 DNS 屏蔽比加密 DNS 不通更要紧，后者仍然写在要点里
+        data, names = self.encrypted_dns_data(5)
+        self.analyze(data, names, env='dns_hijack\t1\n')
+        self.assert_verdict('dns_tampered')
+        text = self.text()
+        self.assertIn('│ ! 53 被劫持', text)
+        self.assertIn('  ! 加密 DNS  5 个域名都查不到地址', text)
+        self.assertIs(self.json()['encrypted_dns_down'], True)
+
     def test_trigger_test_says_why_names_could_not_be_tested(self):
         self.analyze(rows(*self.calibration(), self.direct()), [('ai', 'a.example')], env='dns_hijack\t1\n')
         write(self.work / 'trigger.tsv', 'ai\ta.example\t5.5.5.5\t8.8.8.8\t8.8.8.8\tok\n'
@@ -1816,6 +1874,23 @@ class IntegrationTests(unittest.TestCase):
         result = self.run_script(*self.common(), '-j')
         self.assertNotIn('timed out', result.stdout)
         self.assertIs(json.loads(result.stdout)['dns_query']['Cloudflare'], None)
+
+    def test_blocked_encrypted_dns_is_not_reported_as_working(self):
+        self.state_file('exit_for', 'default 8.8.8.8\n')
+        self.state_file('doh_down', '')
+        result = self.run_script(*self.common(), '--exit-code')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('│ ! 加密 DNS 不通│', result.stdout)
+        self.assertNotIn('都能解析', result.stdout)
+        data = json.loads(self.run_script(*self.common(), '-j').stdout)
+        self.assertIs(data['encrypted_dns_down'], True)
+        self.assertEqual({t['system_dns']['evidence'] for t in data['targets']}, {'direct'})
+        self.assertEqual({t['encrypted_dns']['evidence'] for t in data['targets']}, {'dns'})
+        # 只有一个域名查不到：加密 DNS 还是通的
+        self.state_file('doh_down', 'a.example\n')
+        data = json.loads(self.run_script(*self.common(), '-j').stdout)
+        self.assertIs(data['encrypted_dns_down'], False)
+        self.assertEqual([t['encrypted_dns']['evidence'] for t in data['targets']], ['dns', 'direct'])
 
     def test_dns_hijack_detected(self):
         (self.state / 'hijack').touch()
