@@ -2280,6 +2280,15 @@ END {
   # 读数，那个出口也许正是别的目标的分流出口，不能因此并进默认出口。基线是最早问它的那一次，也算在内
   nstab = 0; ndist = 1; STAB[BASE] = 1
   for (i = 1; i <= n; i++) if (KD[i] == "S" && EX[i] != "-") { if (++STAB[EX[i]] == 1) ndist++ }
+  # 出口在校准的那几秒里换了（重拨）：基线的出口别的中立回显也见过，校准完就再没有读数见过它。连问的那几次
+  # 全在换了之后，原来的出口只有基线这一次，按见过两次算
+  early = 0; late = 0
+  for (i = 1; i <= n; i++) {
+    if (EX[i] != BASE) continue
+    if (KD[i] != "C") late = 1
+    else if (MT[i] == "trace" || MT[i] == "plain") early = 1
+  }
+  if (early && !late) STAB[BASE]++
   for (e in STAB) if (STAB[e] >= 2) nstab++
   if (nstab >= 2 || ndist >= 3) {
     find_pool()
