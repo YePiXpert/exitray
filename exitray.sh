@@ -30,7 +30,7 @@ set -u
 set -f # 路径里的 ? 不能被当成通配符
 export LC_ALL=C
 
-VERSION="2.4.3"
+VERSION="2.4.4"
 UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'
 CATEGORIES='ai meta telegram social google stream finance crypto bank shop dev game local'
 
@@ -1550,6 +1550,48 @@ run_pass() {
   done
 }
 
+# 系统 DNS 每一轮都没查到、加密 DNS 却查得到的域名，每行“分类 域名”。绝大多数域名都这样时是解析器本身用不了
+# （和 judge 里的 down 是同一个比例），一个个再问只是白等，这时什么都不输出
+missed_names() {
+  awk -F'\t' -v F_ROWS="$WORK/rows.tsv" '
+    FILENAME == F_ROWS {
+      k = $3 " " $4
+      if ($1 == "T" && $2 == "P") { if ($8 == "dns") miss[k] = 1; else got[k] = 1 }
+      else if ($1 == "T" && $8 != "dns" && $8 != "dnsblock" && $8 != "fakeip") enc[k] = 1
+      next
+    }
+    $0 in got { if ($0 !~ / [0-9.]+$/) ok++; next }
+    ($0 in miss) && ($0 in enc) { name[++n] = $0 }
+    END {
+      if (n >= 5 && n * 5 >= (n + ok) * 4) exit
+      for (i = 1; i <= n; i++) print name[i]
+    }' "$WORK/rows.tsv" "$WORK/targets.txt"
+}
+
+# 查不到不一定是被屏蔽：解析器正忙，或者上游一时没应答，也是查不到。这些域名隔几秒再问两轮，问到了就和普通的
+# 一轮一样接着测；一次都没问到，analyze 才算它被屏蔽
+run_reask() {
+  local r count left group name
+  missed_names > "$WORK/missed.txt"
+  count=$(ui_lines "$WORK/missed.txt")
+  (( count > 0 )) || return 0
+  step_begin "再问没查到的域名" "$(( count * 2 ))" "$PROGRESS"
+  for r in 1 2; do
+    # 没查到的结果，解析器自己也会缓存几秒（systemd-resolved 是 10 秒）。紧接着问，问到的还是上一次的
+    sleep 5 &
+    wait_all
+    while read -r group name; do
+      STEP_DETAIL=$name
+      spawn probe_target P "$group" "$name" "$(( ROUNDS + r ))"
+    done < "$WORK/missed.txt"
+    STEP_DETAIL=''
+    wait_all
+  done
+  missed_names > "$WORK/missed.txt"
+  left=$(ui_lines "$WORK/missed.txt")
+  step_end "$count 个，$(( count - left )) 个又查到了"
+}
+
 # 用外地节点 IP 做对照：查询前后的真实出口。这些 IP 本机没解析过，不受之前的结果影响。
 # 测不了的记下卡在哪一步：nofar 拿不到外地节点的 IP，noecho 那个 IP 不回显，
 # mismatch 明文应答里没有那个 IP（53 端口被劫持时，应答是劫持方按自己的位置给的）
@@ -2540,8 +2582,11 @@ END {
     pl = S_L; px = S_X; pe = S_E; pm = S_M; pa = S_A; pt = S_T; po = S_O
     summarize(key, "E")
     el = S_L; ex = S_X; ee = S_E; em = S_M
-    # 系统 DNS 解析成不可用的地址，或查不到而 DoH 查得到，都算 DNS 屏蔽
-    if (pe == "dnsblock" || (pe == "dns" && ex != "-")) { cls = "dnsblock"; pl = "X"; pe = "dnsblock" }
+    # 加密 DNS 给的也不是能用的地址：域名自己就指向 0.0.0.0 或内网，不是谁在屏蔽，和两边都查不到一样
+    if ((ee == "dnsblock" || ee == "fakeip") && (pe == "dnsblock" || pe == "dns")) { pe = "dns"; ee = "dns" }
+    # 系统 DNS 解析成不可用的地址，或查不到而 DoH 查得到，都算 DNS 屏蔽。查得到就行：那个 IP 看不出走哪个出口，
+    # 或者连不上，系统 DNS 不给地址这件事都是一样的
+    if (pe == "dnsblock" || (pe == "dns" && el != "-" && ee != "dns")) { cls = "dnsblock"; pl = "X"; pe = "dnsblock" }
     else if (pe == "fakeip") cls = "fakeip"
     else if (key in BYIP) cls = "byip"
     else if (px == "-") cls = "unknown"
@@ -3097,6 +3142,7 @@ FILENAME == F_DETAIL { ndt++; DL[ndt] = $0; next }
 END {
   V = ENVV["verdict"]
   nblock = ENVV["n_dnsblock"] + 0; nfake = ENVV["n_fakeip"] + 0; nweak = ENVV["n_weak"] + 0
+  nblockopen = ENVV["n_dnsblock_open"] + 0
   nunk = ENVV["n_unknown"] + 0; ndead = ENVV["n_unreachable"] + 0
   nopen = nunk + nweak + nfake
   hijack = (ENVV["dns_hijack"] == 1)
@@ -3147,9 +3193,9 @@ END {
   print ""
 
   # ---------- 结论。判断在 judge 里做，这里只管怎么说 ----------
-  # 只找到一个出口时，有目标证据不足、DNS 用不了，或有网段的路由改了道，都不能说“出口没有分流”：没测到的、
-  # 改了道的流量可能从没发现的出口出去
-  unsure = (nopen + ndivnet > 0 || nodata || down)
+  # 只找到一个出口时，有目标证据不足（包括被屏蔽的）、DNS 用不了，或有网段的路由改了道，都不能说“出口没有分流”：
+  # 没测到的、改了道的流量可能从没发现的出口出去
+  unsure = (nopen + nblockopen + ndivnet > 0 || nodata || down)
   nosplit = unsure ? "没发现第二个出口" : V4 "出口没有分流"
   if (V == "split") {
     kind = "bad"; label = "有分流"
@@ -3190,6 +3236,7 @@ END {
     else if (nopen > 0) T3[1] = nopen " 个待确认"
     else if (nodata) T3[1] = "目标都没测成"
     else if (down) T3[1] = "系统 DNS 没测"
+    else if (nblockopen > 0) T3[1] = nblockopen " 个没测到"
     else T3[1] = ndivnet " 个网段改道"
     T3[1] = DIM T3[1] R
   }
@@ -3756,7 +3803,7 @@ END {
   v6note = (("ipv6" in ENVV) && ENVV["ipv6"] != "-") ? "本机还有 IPv6 出口，这次没测；支持 IPv6 的网站一般优先走 IPv6" : ""
   V4 = (v6note != "") ? "IPv4 " : ""
   # 有目标证据不足、DNS 用不了，或有目标的路由改了道，不能说“出口没有分流”（和文字报告的抬头一样）
-  nosplit = (nopen + ndiv > 0 || nodata || down) ? "没发现第二个出口" : V4 "出口没有分流"
+  nosplit = (nopen + ENVV["n_dnsblock_open"] + ndiv > 0 || nodata || down) ? "没发现第二个出口" : V4 "出口没有分流"
   nother = 0; norg = 0
   for (j = 1; j <= nx; j++) if (XORG[j] == "-") norg++
   if (XORG[1] != "-")
@@ -4018,13 +4065,14 @@ judge() {
         # 系统 DNS 答得上来、加密 DNS 却查不到的域名。两边都查不到的多半是域名失效，不算在加密 DNS 头上
         else if ($5 != "dns") encfail++
       }
-      # 系统 DNS 给的地址不能用，或者查不到而加密 DNS 查得到，是系统 DNS 的问题；两边都查不到（或者加密 DNS
-      # 没测）的分不清是谁的问题，单独数。noaddr 是哪边都没给出能用的地址
-      if ($5 == "dnsblock" || ($5 == "dns" && got)) sysfail++
-      if ($5 == "dns" && !got) nodns++
+      # 系统 DNS 给的地址不能用，或者查不到而加密 DNS 查得到，是系统 DNS 的问题，analyze 都记成 dnsblock；两边都
+      # 查不到（或者加密 DNS 没测）的分不清是谁的问题，单独数。noaddr 是哪边都没给出能用的地址
+      if ($5 == "dnsblock") sysfail++
+      if ($5 == "dns") nodns++
       if (($5 == "dns" || $5 == "dnsblock") && !got) noaddr++
     }
-    $14 == "dnsblock" { block++; next }
+    # 被屏蔽的目标，出口只能看加密 DNS 那边。那边也没有确凿证据的单独数：它可能从没发现的出口出去
+    $14 == "dnsblock" { block++; if ($12 != "direct" && $12 != "inferred") blockopen++; next }
     $14 == "fakeip" { fake++; next }
     # 解析失败、全部 IP 都连不上的目标没有流量可分，单独计数，不影响结论：清单里总会有失效的域名，
     # 从一个地方也分不清是目标挂了还是被拦了
@@ -4059,6 +4107,7 @@ judge() {
       printf "n_diverted\t%d\nn_tls\t%d\nsysdns_down\t%d\n", diverted, tls, down
       printf "n_encdns_failed\t%d\nencdns_down\t%d\n", encfail, encdown
       printf "n_sysdns_failed\t%d\nn_noaddr\t%d\nn_names\t%d\nalldns_down\t%d\n", sysfail + nodns, noaddr, names, alldown
+      printf "n_dnsblock_open\t%d\n", blockopen
     }' "$WORK/env.tsv" "$WORK/exits.tsv" "$WORK/targets.tsv" > "$WORK/verdict.tsv" || die "分析结果时出错"
   # 默认出口是出口池时，池里有几个 IP
   printf 'pool\t%s\n' "$(ui_lines "$WORK/pool.tsv")" >> "$WORK/verdict.tsv"
@@ -4326,8 +4375,9 @@ main() {
     run_trigger
   fi
   run_pass P "$ROUNDS" "系统 DNS"
-  # 嗅探放在复测前面：换了 SNI 才出现、又只出现一次的出口，也要复测过才算数
+  # 嗅探和再问都放在复测前面：换了 SNI 或者再问才出现、又只出现一次的出口，也要复测过才算数
   run_sniff
+  run_reask
   run_retest
   step_begin "收集环境信息"
   # 查询来源和 IPv6 这两项多半是在等超时，放到后台，和下面的稳定性检查同时做
